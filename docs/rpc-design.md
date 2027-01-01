@@ -233,7 +233,7 @@ ZMK 本体に新しいパッチは当てない。
 
 1. 項目1: CLI と Studio（2027-01-01 完了。ihiroky/rokibo-studio#21）
 2. 項目5と、項目4のうち `cormoran_rip`: どちらも使用中のフォークの変更なので、実機確認を1回で済ませる（2027-01-01 完了、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-input-processor#6。右手側 central の実機は未確認）
-3. 項目2と項目3: キー動作の `Apply` として実装する（ファームウェアと Studio は2027-01-01 完了、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-behaviors#2、ihiroky/rokibo-studio#22）。CLI のキー動作コマンドは未着手
+3. 項目2と項目3: キー動作の `Apply` として実装する（ファームウェアと Studio は2027-01-01 完了、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-behaviors#2、ihiroky/rokibo-studio#22）。CLI の `behavior` コマンドも実装し、同じドングルで確認済み
 4. CPI など、コンボ、マクロ。項目4の残りもここで行う
 
 ## 実装の順序
@@ -255,4 +255,6 @@ cormoran の各モジュールの変更は、`ihiroky` のフォーク上に実�
 - `.proto` は各モジュールを正とし、CLI は `west.yml` の固定版から取り込む。
 - Studio は、`Apply` がある設定では旧手順を持たない。`Apply` のないファームウェアでは、更新を案内する。残りの設定も、`Apply` に対応した時点で旧手順を外す。
 - CLI の `--json` は、値を元の型で出力する。倍率は数値、レイヤーは番号の配列とする。
-- CLI は GitHub の公開リポジトリに置く。
+- CLI は GitHub の公開リポジトリ（ihiroky/rokibo-cli）に置く。
+- CLI の `behavior` は、参照にもロックの解除を必要とする。動作名の取得を ZMK 本体が制限しており、番号だけでは何の動作か分からないためである。キー動作の RPC 自体は、ロック中の参照を許可したままにする。
+- CLI の `behavior add` では番号を必ず指定する。自動で選ぶと、削除した番号がキーマップに残っていた場合、そのキーが新しい定義で動くためである。

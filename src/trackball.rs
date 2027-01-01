@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::error::{Error, Kind, Result};
+use crate::error::{Error, Kind, Result, device_error};
 use crate::proto::trackball as pb;
 use crate::session::{Port, Session, unexpected};
 use pb::request::RequestType;
@@ -206,35 +206,10 @@ fn request<P: Port>(session: &mut Session<P>, request_type: RequestType) -> Resu
     let response: pb::Response = session.call(SUBSYSTEM, &request)?;
     match response.response_type {
         Some(pb::response::ResponseType::Info(info)) => Ok(info),
-        Some(pb::response::ResponseType::Error(error)) => Err(device_error(&error)),
+        Some(pb::response::ResponseType::Error(error)) => {
+            Err(device_error(error.code, &error.message))
+        }
         None => Err(unexpected()),
-    }
-}
-
-fn device_error(error: &pb::ErrorResponse) -> Error {
-    use pb::ErrorCode as Code;
-    match error.code() {
-        Code::Locked => Error::locked(),
-        Code::InvalidArgument => {
-            Error::usage("機器が値を受け付けませんでした。設定は変わっていません。")
-        }
-        Code::Conflict => Error::new(
-            Kind::Conflict,
-            "読み取り後に設定が変わったため、中止しました。もう一度実行してください。",
-        ),
-        Code::UnsavedChanges => Error::new(
-            Kind::Conflict,
-            "保存していない変更が機器に残っています。変更したアプリで保存するか、--discard-unsaved を付けて破棄してください。",
-        ),
-        Code::Unsupported => {
-            Error::failed("このファームウェアは、指定した設定の変更に対応していません。")
-        }
-        Code::StorageFailed => Error::failed("機器が保存に失敗しました。設定は元の値のままです。"),
-        Code::StateUnknown => Error::new(
-            Kind::Unknown,
-            "保存に失敗し、一部の設定だけが変わった可能性があります。get で確認し、必要ならキーボードを再起動してください。",
-        ),
-        _ => Error::failed(format!("機器が操作を拒否しました: {}", error.message)),
     }
 }
 

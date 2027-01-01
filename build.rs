@@ -4,6 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (file, include) in [
         ("studio.proto", "proto/zmk"),
         ("trackball.proto", "proto/rokibo"),
+        ("runtime_behaviors.proto", "proto/ihiroky"),
     ] {
         prost_build::compile_fds(protox::compile([file], [include])?)?;
     }

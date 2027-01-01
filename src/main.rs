@@ -1,4 +1,6 @@
+mod behavior;
 mod error;
+mod keys;
 mod proto;
 mod session;
 #[cfg(test)]
@@ -27,7 +29,9 @@ const PRODUCT: &str = "rokibo";
 
 例:
   rokibo get
-  rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=6"
+  rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=6
+  rokibo behavior list
+  rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS"
 )]
 struct Cli {
     /// シリアルポート。省略すると接続中の Rokibo を探します
@@ -52,6 +56,103 @@ enum Command {
     },
     /// 設定を変更して保存します。1つでも失敗したら、どれも変更しません
     Set(SetArgs),
+    /// キー動作（Hold-Tap、Tap Dance、Mod-Morph）を参照・変更します。ロックの解除が必要です
+    #[command(subcommand)]
+    Behavior(BehaviorCommand),
+}
+
+#[derive(Args)]
+struct Unlock {
+    /// ロックの解除を待ちます。秒数を省略すると60秒待ちます
+    #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "60", require_equals = true)]
+    wait_unlock: Option<u64>,
+}
+
+const TARGET_HELP: &str = "\
+対象:
+  tap-dance:0、mod-morph:0  種類と定義番号
+  \"Mod-Tap\"                 Hold-Tap は名前。behavior list で確認できます";
+
+const BEHAVIOR_HELP: &str = "\
+対象:
+  tap-dance:0、mod-morph:0  種類と定義番号
+  \"Mod-Tap\"                 Hold-Tap は名前。behavior list で確認できます
+
+共通の設定:
+  name                         表示名。空にすると既定の名前に戻ります
+Tap Dance:
+  tapping_term_ms              次のタップを待つ時間（ミリ秒）
+  bindings                     1回、2回…と押したときの動作。key:ESC,key:CAPS のように並べます
+Mod-Morph:
+  normal、morph                通常の動作と、修飾キーを押しているときの動作
+  mods                         切り替える修飾キー。LSHFT,RSHFT または none
+  keep_mods                    切り替え後も送る修飾キー。指定方法は mods と同じです
+Hold-Tap:
+  tapping_term_ms              長押しと判定するまでの時間（ミリ秒）
+  quick_tap_ms                 タップ直後の長押しをタップの連打にする時間。none で無効
+  require_prior_idle_ms        直前の入力からこの時間内はタップにする。none で無効
+  flavor                       hold-preferred、balanced、tap-preferred、tap-unless-interrupted
+  hold_while_undecided、hold_while_undecided_linger、retro_tap、hold_trigger_on_release
+                               true または false
+  hold、tap                    長押しとタップの動作名。引数はキーマップで指定します
+
+動作:
+  key:ESC、key:LSHFT+N2        キー入力。ZMK のキー名で指定します
+  \"Momentary Layer:1\"        動作名と引数。引数は : で区切ります";
+
+#[derive(Subcommand)]
+enum BehaviorCommand {
+    /// Hold-Tap と、定義済みの Tap Dance、Mod-Morph を一覧にします
+    List {
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// 1件の設定を KEY=VALUE の形で表示します
+    #[command(after_help = TARGET_HELP)]
+    Get {
+        #[arg(value_name = "TARGET")]
+        target: behavior::Target,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// 1件の設定を変更して保存します。失敗したら、何も変更しません
+    #[command(after_help = BEHAVIOR_HELP)]
+    Set(BehaviorArgs),
+    /// 空いている番号に Tap Dance または Mod-Morph を作ります
+    ///
+    /// 削除した番号がキーマップに残っていると、そのキーが新しい定義で動きます。
+    #[command(after_help = BEHAVIOR_HELP)]
+    Add(BehaviorArgs),
+    /// Tap Dance と Mod-Morph は定義を削除し、Hold-Tap は初期設定に戻します
+    #[command(after_help = TARGET_HELP)]
+    Reset {
+        #[arg(value_name = "TARGET")]
+        target: behavior::Target,
+        #[command(flatten)]
+        unlock: Unlock,
+        #[command(flatten)]
+        discard: DiscardBehaviors,
+    },
+}
+
+#[derive(Args)]
+struct DiscardBehaviors {
+    /// 対象に保存していない変更が残っていたら、破棄してから変更します。
+    /// ほかのアプリで変えた、すべてのキー動作の未保存の変更が対象です
+    #[arg(long)]
+    discard_unsaved: bool,
+}
+
+#[derive(Args)]
+struct BehaviorArgs {
+    #[arg(value_name = "TARGET")]
+    target: behavior::Target,
+    #[arg(value_name = "KEY=VALUE", required = true)]
+    assignments: Vec<behavior::Assignment>,
+    #[command(flatten)]
+    unlock: Unlock,
+    #[command(flatten)]
+    discard: DiscardBehaviors,
 }
 
 #[derive(Args)]
@@ -63,9 +164,8 @@ enum Command {
 struct SetArgs {
     #[arg(value_name = "KEY=VALUE", required = true)]
     assignments: Vec<Assignment>,
-    /// ロックの解除を待ちます。秒数を省略すると60秒待ちます
-    #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "60", require_equals = true)]
-    wait_unlock: Option<u64>,
+    #[command(flatten)]
+    unlock: Unlock,
     /// 保存していない変更が機器に残っていたら、破棄してから変更します。
     /// ほかのアプリで変えた回転や慣性など、ボールの全設定が対象です
     #[arg(long)]
@@ -92,6 +192,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Info => info(&mut session, &path, cli.json),
         Command::Get { keys } => get(&mut session, keys, cli.json),
         Command::Set(args) => set(&mut session, args, cli.json),
+        Command::Behavior(command) => behavior(&mut session, command, cli.json),
     }
 }
 
@@ -142,12 +243,18 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
     } else {
         None
     };
+    let behaviors_api = if session.has(behavior::SUBSYSTEM) {
+        Some(behavior::list(session)?.api_version)
+    } else {
+        None
+    };
     if json {
         print_json(&serde_json::json!({
             "port": path,
             "name": name,
             "locked": locked,
             "trackball_api_version": api,
+            "behaviors_api_version": behaviors_api,
             "subsystems": session.subsystems(),
         }));
         return Ok(());
@@ -162,14 +269,13 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
             "解除済み"
         }
     );
-    println!(
-        "トラックボール: {}",
-        match api {
-            None => "非対応".to_owned(),
-            Some(0) => "参照のみ（ファームウェアの更新が必要）".to_owned(),
-            Some(version) => format!("参照と変更（API {version}）"),
-        }
-    );
+    let support = |api| match api {
+        None => "非対応".to_owned(),
+        Some(0) => "参照のみ（変更にはファームウェアの更新が必要）".to_owned(),
+        Some(version) => format!("参照と変更（API {version}）"),
+    };
+    println!("トラックボール: {}", support(api));
+    println!("キー動作: {}", support(behaviors_api));
     println!("サブシステム: {}", session.subsystems().join(", "));
     Ok(())
 }
@@ -202,9 +308,7 @@ fn get<P: Port>(session: &mut Session<P>, keys: &[Key], json: bool) -> Result<()
 fn set<P: Port>(session: &mut Session<P>, args: &SetArgs, json: bool) -> Result<()> {
     // Report mistakes before asking the user to unlock.
     trackball::check(&trackball::get(session)?, &args.assignments)?;
-    if let Some(seconds) = args.wait_unlock {
-        wait_unlock(session, Duration::from_secs(seconds))?;
-    }
+    wait_unlock(session, &args.unlock)?;
     let mut info = trackball::get(session)?;
     if info.unsaved && args.discard_unsaved {
         info = trackball::discard(session)?;
@@ -216,7 +320,91 @@ fn set<P: Port>(session: &mut Session<P>, args: &SetArgs, json: bool) -> Result<
     Ok(())
 }
 
-fn wait_unlock<P: Port>(session: &mut Session<P>, limit: Duration) -> Result<()> {
+fn behavior<P: Port>(
+    session: &mut Session<P>,
+    command: &BehaviorCommand,
+    json: bool,
+) -> Result<()> {
+    use behavior::{Catalog, Change};
+    let (target, change, unlock, discard) = match command {
+        BehaviorCommand::List { unlock } => {
+            require_unlock(session, unlock)?;
+            let catalog = Catalog::read(session)?;
+            print_behaviors(&behavior::all(session, &catalog)?, &catalog, json);
+            return Ok(());
+        }
+        BehaviorCommand::Get { target, unlock } => {
+            require_unlock(session, unlock)?;
+            let catalog = Catalog::read(session)?;
+            let entry = behavior::get(session, &catalog, target)?;
+            print_behavior(&entry, &catalog, json);
+            if entry.unsaved() {
+                eprintln!("注意: 保存していない変更を含みます。");
+            }
+            return Ok(());
+        }
+        BehaviorCommand::Set(args) => {
+            behavior::check(&args.target, &args.assignments, false)?;
+            let change = Change::Set(&args.assignments);
+            (&args.target, change, &args.unlock, &args.discard)
+        }
+        BehaviorCommand::Add(args) => {
+            behavior::check(&args.target, &args.assignments, true)?;
+            let change = Change::Add(&args.assignments);
+            (&args.target, change, &args.unlock, &args.discard)
+        }
+        BehaviorCommand::Reset {
+            target,
+            unlock,
+            discard,
+        } => (target, Change::Reset, unlock, discard),
+    };
+    require_unlock(session, unlock)?;
+    let catalog = Catalog::read(session)?;
+    let entry = behavior::change(session, &catalog, target, &change, discard.discard_unsaved)?;
+    print_behavior(&entry, &catalog, json);
+    Ok(())
+}
+
+fn print_behavior(entry: &behavior::Entry, catalog: &behavior::Catalog, json: bool) {
+    if json {
+        print_json(&entry.to_json(catalog));
+    } else {
+        print!("{}", entry.to_text(catalog));
+    }
+}
+
+fn print_behaviors(entries: &[behavior::Entry], catalog: &behavior::Catalog, json: bool) {
+    if json {
+        print_json(&entries.iter().map(|entry| entry.to_json(catalog)).collect());
+        return;
+    }
+    let width = entries.iter().map(|entry| entry.target().chars().count());
+    let width = width.max().unwrap_or(0);
+    for entry in entries {
+        let state = match (entry.unsaved(), entry.customized()) {
+            (true, _) => "未保存  ",
+            (false, true) => "変更済み",
+            (false, false) => "初期設定",
+        };
+        let line = format!("{:width$}  {state}  {}", entry.target(), entry.name());
+        println!("{}", line.trim_end());
+    }
+}
+
+fn require_unlock<P: Port>(session: &mut Session<P>, unlock: &Unlock) -> Result<()> {
+    wait_unlock(session, unlock)?;
+    if session.locked()? {
+        return Err(Error::locked());
+    }
+    Ok(())
+}
+
+fn wait_unlock<P: Port>(session: &mut Session<P>, unlock: &Unlock) -> Result<()> {
+    let Some(seconds) = unlock.wait_unlock else {
+        return Ok(());
+    };
+    let limit = Duration::from_secs(seconds);
     let start = Instant::now();
     let mut prompted = false;
     while session.locked()? {
