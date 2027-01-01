@@ -87,6 +87,9 @@ pub fn device_error(code: i32, message: &str) -> Error {
             Kind::Unknown,
             "保存に失敗し、一部の設定だけが変わった可能性があります。現在の値を確認し、必要ならキーボードを再起動してください。",
         ),
+        Code::PeripheralUnavailable => {
+            Error::failed("右側が接続されていません。設定は変わっていません。")
+        }
         _ => Error::failed(format!("機器が操作を拒否しました: {}", message)),
     }
 }

@@ -9,14 +9,17 @@ use prost::Message;
 
 use crate::behavior::SUBSYSTEM as BEHAVIORS;
 use crate::error::Kind;
+use crate::proto::pmw3610 as ps;
 use crate::proto::runtime_behaviors as rb;
 use crate::proto::trackball as pb;
 use crate::proto::zmk::{behaviors, core, custom, meta, studio};
+use crate::sensor::SUBSYSTEM as SENSOR;
 use crate::session::{Deframer, Session, frame};
 use crate::{Cli, Command, SetArgs};
 
 const TRACKBALL_INDEX: u32 = 7;
 const BEHAVIORS_INDEX: u32 = 9;
+const SENSOR_INDEX: u32 = 11;
 
 const KEY_PRESS: u32 = 1;
 const LAYER: u32 = 2;
@@ -47,6 +50,60 @@ struct Keyboard {
     fail_with: Option<pb::ErrorCode>,
     applied: u32,
     behaviors: Behaviors,
+    sensor: Sensor,
+}
+
+/// The sensor of the right half.
+struct Sensor {
+    /// 0 if the computer is connected to the right half, without a dongle.
+    source: u32,
+    connected: bool,
+    api_version: u32,
+    values: ps::SensorSettings,
+    staged: Option<ps::SensorSettings>,
+    fail_with: Option<ps::ErrorCode>,
+    relayed: u32,
+    /// Notifications to send after the response.
+    answers: Vec<ps::Notification>,
+}
+
+impl Sensor {
+    fn new() -> Self {
+        Self {
+            source: 2,
+            connected: true,
+            api_version: 1,
+            values: ps::SensorSettings {
+                cpi: Some(600),
+                report_interval_min_ms: Some(8),
+                run_downshift_ms: Some(128),
+                rest1_downshift_ms: Some(5000),
+                rest2_downshift_ms: Some(17000),
+                rest1_sample_ms: Some(40),
+                rest2_sample_ms: Some(100),
+                rest3_sample_ms: Some(300),
+                force_awake: Some(false),
+            },
+            staged: None,
+            fail_with: None,
+            relayed: 0,
+            answers: vec![],
+        }
+    }
+
+    fn state(&self) -> ps::SettingsState {
+        let values = self.staged.unwrap_or(self.values);
+        ps::SettingsState {
+            device_index: 0,
+            settings_id: "ball".into(),
+            values: Some(values),
+            defaults: Some(values),
+            unsaved: self.staged.is_some(),
+            revision: values.encode_to_vec().iter().fold(17, |sum, byte| {
+                sum.wrapping_mul(31u32).wrapping_add((*byte).into())
+            }),
+        }
+    }
 }
 
 /// The rules and name by behavior and definition ID.
@@ -138,7 +195,119 @@ impl Behaviors {
     }
 }
 
+fn sensor_error(code: ps::ErrorCode) -> Option<ps::response::ResponseType> {
+    Some(ps::response::ResponseType::Error(ps::ErrorResponse {
+        message: "error".into(),
+        code: code.into(),
+    }))
+}
+
 impl Keyboard {
+    /// What the image connected to the computer answers.
+    fn sensor(&mut self, request: ps::request::RequestType) -> Option<ps::response::ResponseType> {
+        use ps::request::RequestType as Request;
+        use ps::response::ResponseType as Response;
+        let source = match &request {
+            Request::GetInfo(get) => get.source,
+            Request::GetSettings(get) => get.source,
+            Request::Discard(discard) => discard.source,
+            Request::Apply(apply) => apply.source,
+            other => panic!("unexpected request {other:?}"),
+        };
+        let all = source == u32::MAX;
+        if self.sensor.source == 0 {
+            assert!(source == 0 || all);
+            return self.sensor_half(request);
+        }
+        if !all {
+            assert_eq!(source, self.sensor.source);
+        }
+        if !self.sensor.connected && !all {
+            return sensor_error(ps::ErrorCode::PeripheralUnavailable);
+        }
+        let mut request_id = 0;
+        if self.sensor.connected {
+            self.sensor.relayed += 1;
+            request_id = self.sensor.relayed;
+            if let Some(answer) = self.sensor_half(request) {
+                // The answer to another client's request comes first.
+                self.sensor.answers = [request_id + 100, request_id]
+                    .map(|request_id| ps::Notification {
+                        notification_type: Some(
+                            ps::notification::NotificationType::PeripheralResponse(
+                                ps::PeripheralResponse {
+                                    source: self.sensor.source,
+                                    request_id,
+                                    response: Some(ps::Response {
+                                        response_type: Some(answer.clone()),
+                                    }),
+                                },
+                            ),
+                        ),
+                    })
+                    .into();
+            }
+        }
+        Some(if all {
+            Response::GetInfo(ps::GetInfoResponse {
+                devices: vec![],
+                relay_request_id: request_id,
+                // The dongle has no sensor of its own.
+                api_version: 0,
+            })
+        } else {
+            Response::Deferred(ps::DeferredResponse { request_id })
+        })
+    }
+
+    /// What the half with the sensor answers.
+    fn sensor_half(
+        &mut self,
+        request: ps::request::RequestType,
+    ) -> Option<ps::response::ResponseType> {
+        use ps::request::RequestType as Request;
+        use ps::response::ResponseType as Response;
+        match request {
+            Request::GetInfo(_) => {
+                return Some(Response::GetInfo(ps::GetInfoResponse {
+                    devices: vec![ps::DeviceInfo::default()],
+                    relay_request_id: 0,
+                    api_version: self.sensor.api_version,
+                }));
+            }
+            Request::Discard(_) => self.sensor.staged = None,
+            Request::Apply(apply) => {
+                let state = self.sensor.state();
+                let values = apply.values.unwrap();
+                if values.cpi.is_some_and(|cpi| cpi % 200 != 0) {
+                    return sensor_error(ps::ErrorCode::InvalidArgument);
+                }
+                if state.unsaved {
+                    return sensor_error(ps::ErrorCode::UnsavedChanges);
+                }
+                if apply.expected_revision != Some(state.revision) {
+                    return sensor_error(ps::ErrorCode::Conflict);
+                }
+                if let Some(code) = self.sensor.fail_with {
+                    return sensor_error(code);
+                }
+                if self.lost == Lost::Request {
+                    return None;
+                }
+                self.applied += 1;
+                let old = &mut self.sensor.values;
+                old.cpi = values.cpi.or(old.cpi);
+                old.rest1_sample_ms = values.rest1_sample_ms.or(old.rest1_sample_ms);
+                old.force_awake = values.force_awake.or(old.force_awake);
+                if self.lost == Lost::Response {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        Some(Response::Settings(self.sensor.state()))
+    }
+
     fn new() -> Self {
         let one = Some(pb::Ratio {
             numerator: 1,
@@ -168,6 +337,7 @@ impl Keyboard {
                 staged: BTreeMap::new(),
                 api_version: 1,
             },
+            sensor: Sensor::new(),
         }
     }
 
@@ -333,6 +503,7 @@ impl Keyboard {
                                 subsystems: [
                                     (TRACKBALL_INDEX, "rokibo__trackball"),
                                     (BEHAVIORS_INDEX, BEHAVIORS),
+                                    (SENSOR_INDEX, SENSOR),
                                 ]
                                 .map(|(index, name)| custom::CustomSubsystemInfo {
                                     index,
@@ -353,6 +524,21 @@ impl Keyboard {
                         };
                         custom::response::ResponseType::Call(custom::CallResponse {
                             subsystem_index: BEHAVIORS_INDEX,
+                            payload: response.encode_to_vec(),
+                        })
+                    }
+                    custom::request::RequestType::Call(call)
+                        if call.subsystem_index == SENSOR_INDEX =>
+                    {
+                        if self.locked {
+                            return Some(unlock_required());
+                        }
+                        let request = ps::Request::decode(call.payload.as_slice()).unwrap();
+                        let response = ps::Response {
+                            response_type: Some(self.sensor(request.request_type?)?),
+                        };
+                        custom::response::ResponseType::Call(custom::CallResponse {
+                            subsystem_index: SENSOR_INDEX,
                             payload: response.encode_to_vec(),
                         })
                     }
@@ -397,11 +583,7 @@ impl Keyboard {
                     response_type: Some(response_type),
                 }))
             }
-            _ => Some(Response::Meta(meta::Response {
-                response_type: Some(meta::response::ResponseType::SimpleError(
-                    meta::ErrorConditions::UnlockRequired.into(),
-                )),
-            })),
+            _ => Some(unlock_required()),
         }
     }
 
@@ -411,6 +593,14 @@ impl Keyboard {
         };
         self.output.extend(frame(&message.encode_to_vec()));
     }
+}
+
+fn unlock_required() -> studio::request_response::Subsystem {
+    studio::request_response::Subsystem::Meta(meta::Response {
+        response_type: Some(meta::response::ResponseType::SimpleError(
+            meta::ErrorConditions::UnlockRequired.into(),
+        )),
+    })
 }
 
 impl Write for &mut Keyboard {
@@ -440,6 +630,23 @@ impl Write for &mut Keyboard {
                     subsystem: Some(subsystem),
                 },
             ));
+            for answer in std::mem::take(&mut self.sensor.answers) {
+                let notification = custom::CustomNotification {
+                    subsystem_index: SENSOR_INDEX,
+                    payload: answer.encode_to_vec(),
+                };
+                self.send(studio::response::Type::Notification(studio::Notification {
+                    subsystem: Some(studio::notification::Subsystem::Custom(
+                        custom::Notification {
+                            notification_type: Some(
+                                custom::notification::NotificationType::CustomNotification(
+                                    notification,
+                                ),
+                            ),
+                        },
+                    )),
+                }));
+            }
         }
         Ok(bytes.len())
     }
@@ -522,7 +729,10 @@ fn reads_the_device() {
     let mut session = Session::open(&mut keyboard).unwrap();
     assert_eq!(session.device_name().unwrap(), "rokibo");
     assert!(!session.locked().unwrap());
-    assert_eq!(session.subsystems(), [BEHAVIORS, "rokibo__trackball"]);
+    assert_eq!(
+        session.subsystems(),
+        [SENSOR, BEHAVIORS, "rokibo__trackball"]
+    );
     crate::info(&mut session, "test", true).unwrap();
     crate::get(&mut session, &[], false).unwrap();
 }
@@ -936,5 +1146,157 @@ fn subsystems_number_their_errors_the_same_way() {
             pb::ErrorCode::try_from(code).unwrap().as_str_name(),
             rb::ErrorCode::try_from(code).unwrap().as_str_name()
         );
+        assert_eq!(
+            pb::ErrorCode::try_from(code).unwrap().as_str_name(),
+            ps::ErrorCode::try_from(code).unwrap().as_str_name()
+        );
     }
+}
+
+fn sensor(keyboard: &mut Keyboard, args: &[&str]) -> Result<(), Kind> {
+    let args = [&["rokibo", "sensor"], args].concat();
+    let Ok(cli) = Cli::try_parse_from(args) else {
+        return Err(Kind::Usage);
+    };
+    let Command::Sensor(command) = cli.command else {
+        unreachable!()
+    };
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    crate::sensor(&mut session, &command, false).map_err(|error| error.kind)
+}
+
+#[test]
+fn changes_the_sensor_through_the_dongle_or_directly() {
+    for source in [0, 2] {
+        let mut keyboard = Keyboard::new();
+        keyboard.sensor.source = source;
+        sensor(&mut keyboard, &["get"]).unwrap();
+        sensor(&mut keyboard, &["get", "cpi", "force_awake"]).unwrap();
+        sensor(&mut keyboard, &["set", "cpi=1200", "force_awake=true"]).unwrap();
+        assert_eq!(keyboard.applied, 1);
+        assert_eq!(
+            keyboard.sensor.values,
+            ps::SensorSettings {
+                cpi: Some(1200),
+                force_awake: Some(true),
+                ..Sensor::new().values
+            }
+        );
+        let state = keyboard.sensor.state();
+        let keys = [crate::sensor::Key::Cpi, crate::sensor::Key::ForceAwake];
+        assert_eq!(
+            crate::sensor::to_text(&state, &keys),
+            "cpi=1200\nforce_awake=true\n"
+        );
+        assert_eq!(
+            crate::sensor::to_json(&state, &keys),
+            serde_json::json!({"cpi": 1200, "force_awake": true})
+        );
+    }
+}
+
+#[test]
+fn refuses_wrong_sensor_arguments() {
+    let mut keyboard = Keyboard::new();
+    for args in [
+        &["set"][..],
+        &["set", "cpi"],
+        &["set", "cpi=fast"],
+        &["set", "cpi=-200"],
+        &["set", "force_awake=1"],
+        &["set", "dpi=800"],
+        &["get", "dpi"],
+        &["set", "cpi=800", "cpi=1000"],
+        &["set", "cpi=850"],
+    ] {
+        assert_eq!(sensor(&mut keyboard, args), Err(Kind::Usage), "{args:?}");
+    }
+    assert_eq!(keyboard.applied, 0);
+    keyboard.locked = true;
+    for args in [&["get"][..], &["set", "cpi=800"]] {
+        assert_eq!(sensor(&mut keyboard, args), Err(Kind::Locked));
+    }
+}
+
+/// Every setting has to reach its own field.
+#[test]
+fn reads_back_each_sensor_setting() {
+    for key in crate::sensor::Key::ALL {
+        let value = if key == crate::sensor::Key::ForceAwake {
+            "true"
+        } else {
+            "7"
+        };
+        let text = format!("{}={value}", key.name());
+        let state = ps::SettingsState {
+            values: Some(crate::sensor::settings_of(&[text.parse().unwrap()])),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::sensor::to_text(&state, &crate::sensor::Key::ALL),
+            text + "\n"
+        );
+    }
+}
+
+#[test]
+fn explains_a_missing_or_outdated_half() {
+    let mut keyboard = Keyboard::new();
+    keyboard.sensor.connected = false;
+    assert_eq!(sensor(&mut keyboard, &["get"]), Err(Kind::Failed));
+    for source in [0, 2] {
+        let mut keyboard = Keyboard::new();
+        keyboard.sensor.source = source;
+        keyboard.sensor.api_version = 0;
+        assert_eq!(
+            sensor(&mut keyboard, &["set", "cpi=800"]),
+            Err(Kind::Failed)
+        );
+        assert_eq!(keyboard.applied, 0);
+    }
+}
+
+#[test]
+fn reports_sensor_errors() {
+    for (code, kind) in [
+        (ps::ErrorCode::StorageFailed, Kind::Failed),
+        (ps::ErrorCode::StateUnknown, Kind::Unknown),
+        (ps::ErrorCode::PeripheralUnavailable, Kind::Failed),
+    ] {
+        let mut keyboard = Keyboard::new();
+        keyboard.sensor.fail_with = Some(code);
+        assert_eq!(sensor(&mut keyboard, &["set", "cpi=800"]), Err(kind));
+    }
+    let mut keyboard = Keyboard::new();
+    keyboard.lost = Lost::Response;
+    assert_eq!(sensor(&mut keyboard, &["set", "cpi=800"]), Ok(()));
+    assert_eq!(keyboard.applied, 1, "the request is not repeated");
+    let mut keyboard = Keyboard::new();
+    keyboard.lost = Lost::Request;
+    assert_eq!(
+        sensor(&mut keyboard, &["set", "cpi=800"]),
+        Err(Kind::Failed)
+    );
+}
+
+#[test]
+fn discards_unsaved_sensor_changes_only_when_told_to() {
+    let mut keyboard = Keyboard::new();
+    keyboard.sensor.staged = Some(ps::SensorSettings {
+        rest1_sample_ms: Some(50),
+        ..keyboard.sensor.values
+    });
+    assert_eq!(
+        sensor(&mut keyboard, &["set", "cpi=800"]),
+        Err(Kind::Conflict)
+    );
+    assert_eq!(
+        sensor(&mut keyboard, &["set", "--discard-unsaved", "cpi=850"]),
+        Err(Kind::Usage)
+    );
+    assert!(keyboard.sensor.staged.is_some());
+    sensor(&mut keyboard, &["set", "--discard-unsaved", "cpi=800"]).unwrap();
+    assert_eq!(keyboard.sensor.values.cpi, Some(800));
+    assert_eq!(keyboard.sensor.values.rest1_sample_ms, Some(40));
 }

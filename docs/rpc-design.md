@@ -234,7 +234,9 @@ ZMK 本体に新しいパッチは当てない。
 1. 項目1: CLI と Studio（2027-01-01 完了。ihiroky/rokibo-studio#21）
 2. 項目5と、項目4のうち `cormoran_rip`: どちらも使用中のフォークの変更なので、実機確認を1回で済ませる（2027-01-01 完了、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-input-processor#6。右手側 central の実機は未確認）
 3. 項目2と項目3: キー動作の `Apply` として実装する（ファームウェアと Studio は2027-01-01 完了、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-behaviors#2、ihiroky/rokibo-studio#22）。CLI の `behavior` コマンドも実装し、同じドングルで確認済み
-4. CPI など、コンボ、マクロ。項目4の残りもここで行う
+4. CPI などのセンサー設定（2027-01-01 完了。ドングル経由で実機確認済み。[sensor-design.md](sensor-design.md)）
+5. ディスプレイとタッチパッド
+6. コンボ、マクロ。項目4の残りもここで行う
 
 ## 実装の順序
 
