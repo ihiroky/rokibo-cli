@@ -2,10 +2,11 @@
 # Copies the .proto files from a zmk-config-rokibo_rev2 west workspace whose
 # modules are at the revisions pinned by its manifest. Needs a C compiler.
 # usage: scripts/sync-proto.sh [zmk-config-rokibo_rev2]
+# WORKSPACE sets another workspace, for example for a git worktree without one.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 config=${1:-$root/../zmk-config-rokibo_rev2}
-workspace=$config/.zmk/dya-studio
+workspace=${WORKSPACE:-$config/.zmk/dya-studio}
 
 # copy <repository> <revision> <path in repository> <destination>
 copy() {
@@ -27,6 +28,9 @@ behaviors=zmk-module-runtime-behaviors
 behaviors_rev=$(pinned "$behaviors")
 sensor=zmk-driver-pmw3610-with-custom-studio-rpc
 sensor_rev=$(pinned "$sensor")
+touchpad=zmk-module-virtual-touchpad
+touchpad_rev=$(pinned "$touchpad")
+config_rev=$(git -C "$config" rev-parse HEAD)
 zmk_rev=$(git -C "$workspace/zmk" rev-parse HEAD)
 messages=modules/msgs/zmk-studio-messages
 messages_rev=$(git -C "$workspace/$messages" rev-parse HEAD)
@@ -37,8 +41,10 @@ done
 copy "$messages" "$messages_rev" LICENSE zmk/LICENSE
 copy "$processor" "$processor_rev" proto/rokibo/trackball/trackball.proto rokibo/trackball.proto
 copy "$processor" "$processor_rev" LICENSE rokibo/LICENSE
+git -C "$config" show "$config_rev:proto/rokibo/display/display.proto" > "$root/proto/rokibo/display.proto"
 copy "$behaviors" "$behaviors_rev" proto/ihiroky/runtime_behaviors/runtime_behaviors.proto ihiroky/runtime_behaviors.proto
 copy "$behaviors" "$behaviors_rev" LICENSE ihiroky/LICENSE
+copy "$touchpad" "$touchpad_rev" proto/ihiroky/virtual_touchpad/virtual_touchpad.proto ihiroky/virtual_touchpad.proto
 copy "$sensor" "$sensor_rev" proto/cormoran/pmw3610/pmw3610.proto cormoran/pmw3610.proto
 copy "$sensor" "$sensor_rev" LICENSE cormoran/LICENSE
 
@@ -59,7 +65,9 @@ Copied by \`scripts/sync-proto.sh\`. Do not edit.
 
 - \`zmk\`: https://github.com/cormoran/zmk-studio-messages $messages_rev
 - \`zmk/keys.txt\`: \`keys.h\` of ZMK $zmk_rev
-- \`rokibo\`: https://github.com/ihiroky/$processor $processor_rev
-- \`ihiroky\`: https://github.com/ihiroky/$behaviors $behaviors_rev
+- \`rokibo/trackball.proto\`: https://github.com/ihiroky/$processor $processor_rev
+- \`rokibo/display.proto\`: https://github.com/ihiroky/zmk-config-rokibo_rev2 $config_rev
+- \`ihiroky/runtime_behaviors.proto\`: https://github.com/ihiroky/$behaviors $behaviors_rev
+- \`ihiroky/virtual_touchpad.proto\`: https://github.com/ihiroky/$touchpad $touchpad_rev
 - \`cormoran\`: https://github.com/ihiroky/$sensor $sensor_rev
 EOF
