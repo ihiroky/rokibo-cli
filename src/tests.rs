@@ -26,6 +26,7 @@ struct Keyboard {
     input: Deframer,
     output: VecDeque<u8>,
     config: pb::Config,
+    saved: Option<pb::Config>,
     api_version: u32,
     unsaved: bool,
     locked: bool,
@@ -52,6 +53,7 @@ impl Keyboard {
                 pointer_scale: one,
                 scroll_scale: one,
             },
+            saved: None,
             api_version: 1,
             unsaved: false,
             locked: false,
@@ -60,6 +62,20 @@ impl Keyboard {
             fail_with: None,
             applied: 0,
         }
+    }
+
+    /// Changes a value without saving it, as another client would.
+    fn stage(&mut self, layers: u32) {
+        self.saved = Some(self.config);
+        self.config.scroll_layers = layers;
+        self.unsaved = true;
+    }
+
+    fn discard(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            self.config = saved;
+        }
+        self.unsaved = false;
     }
 
     fn revision(&self) -> u32 {
@@ -152,6 +168,10 @@ impl Keyboard {
                         let request = pb::Request::decode(call.payload.as_slice()).unwrap();
                         let response_type = match request.request_type? {
                             pb::request::RequestType::GetInfo(_) => self.info(),
+                            pb::request::RequestType::Discard(_) => {
+                                self.discard();
+                                self.info()
+                            }
                             pb::request::RequestType::Apply(apply) => self.apply(&apply)?,
                             other => panic!("unexpected request {other:?}"),
                         };
@@ -373,4 +393,19 @@ fn checks_the_settings_when_the_response_is_lost() {
     let mut keyboard = Keyboard::new();
     keyboard.lost = Lost::Request;
     assert_eq!(set(&mut keyboard, &[value]), Err(Kind::Failed));
+}
+
+#[test]
+fn discards_unsaved_changes_only_when_told_to() {
+    let value = "trackball.sensitivity=2";
+    let mut keyboard = Keyboard::new();
+    keyboard.stage(1);
+    assert_eq!(set(&mut keyboard, &[value]), Err(Kind::Conflict));
+    assert_eq!(keyboard.config.scroll_layers, 1);
+    let refused = "trackball.scroll_layers=31";
+    assert!(set(&mut keyboard, &["--discard-unsaved", refused]).is_err());
+    assert!(keyboard.unsaved);
+    assert_eq!(set(&mut keyboard, &["--discard-unsaved", value]), Ok(()));
+    assert_eq!(keyboard.config.scroll_layers, 64);
+    assert_eq!(keyboard.config.pointer_scale, ratio(2, 1));
 }

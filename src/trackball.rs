@@ -192,7 +192,7 @@ fn device_error(error: &pb::ErrorResponse) -> Error {
         ),
         Code::UnsavedChanges => Error::new(
             Kind::Conflict,
-            "保存していない変更が機器に残っています。変更したアプリで保存か破棄をするか、キーボードを再起動してから実行してください。",
+            "保存していない変更が機器に残っています。変更したアプリで保存するか、--discard-unsaved を付けて破棄してください。",
         ),
         Code::Unsupported => {
             Error::failed("このファームウェアは、指定した設定の変更に対応していません。")
@@ -208,6 +208,11 @@ fn device_error(error: &pb::ErrorResponse) -> Error {
 
 pub fn get<P: Port>(session: &mut Session<P>) -> Result<pb::Info> {
     request(session, RequestType::GetInfo(pb::GetInfoRequest {}))
+}
+
+/// Drops changes that are not saved, including settings this command does not show.
+pub fn discard<P: Port>(session: &mut Session<P>) -> Result<pb::Info> {
+    request(session, RequestType::Discard(pb::DiscardRequest {}))
 }
 
 /// Checks what can be checked without changing anything.

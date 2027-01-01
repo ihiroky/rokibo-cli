@@ -66,6 +66,10 @@ struct SetArgs {
     /// ロックの解除を待ちます。秒数を省略すると60秒待ちます
     #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "60", require_equals = true)]
     wait_unlock: Option<u64>,
+    /// 保存していない変更が機器に残っていたら、破棄してから変更します。
+    /// ほかのアプリで変えた回転や慣性など、ボールの全設定が対象です
+    #[arg(long)]
+    discard_unsaved: bool,
 }
 
 fn main() -> ExitCode {
@@ -201,7 +205,11 @@ fn set<P: Port>(session: &mut Session<P>, args: &SetArgs, json: bool) -> Result<
     if let Some(seconds) = args.wait_unlock {
         wait_unlock(session, Duration::from_secs(seconds))?;
     }
-    let info = trackball::get(session)?;
+    let mut info = trackball::get(session)?;
+    if info.unsaved && args.discard_unsaved {
+        info = trackball::discard(session)?;
+        eprintln!("保存していない変更を破棄しました。");
+    }
     let info = trackball::set(session, &info, &args.assignments)?;
     let keys: Vec<_> = args.assignments.iter().map(Assignment::key).collect();
     print_settings(&info, &keys, json);
