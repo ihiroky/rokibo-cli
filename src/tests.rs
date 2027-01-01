@@ -9,9 +9,12 @@ use prost::Message;
 
 use crate::behavior::SUBSYSTEM as BEHAVIORS;
 use crate::error::Kind;
+use crate::local::Settings;
+use crate::proto::display as ds;
 use crate::proto::pmw3610 as ps;
 use crate::proto::runtime_behaviors as rb;
 use crate::proto::trackball as pb;
+use crate::proto::virtual_touchpad as vt;
 use crate::proto::zmk::{behaviors, core, custom, meta, studio};
 use crate::sensor::SUBSYSTEM as SENSOR;
 use crate::session::{Deframer, Session, frame};
@@ -20,6 +23,8 @@ use crate::{Cli, Command, SetArgs};
 const TRACKBALL_INDEX: u32 = 7;
 const BEHAVIORS_INDEX: u32 = 9;
 const SENSOR_INDEX: u32 = 11;
+const DISPLAY_INDEX: u32 = 13;
+const TOUCHPAD_INDEX: u32 = 15;
 
 const KEY_PRESS: u32 = 1;
 const LAYER: u32 = 2;
@@ -51,6 +56,46 @@ struct Keyboard {
     applied: u32,
     behaviors: Behaviors,
     sensor: Sensor,
+    display: Display,
+}
+
+/// The display and the touchpad answer the same way, so only the display does more than read.
+struct Display {
+    /// Older firmware refuses all requests.
+    outdated: bool,
+    values: ds::Settings,
+    staged: Option<ds::Settings>,
+    fail_with: Option<ds::ErrorCode>,
+}
+
+impl Display {
+    fn new() -> Self {
+        Self {
+            outdated: false,
+            values: ds::Settings {
+                auto_off_seconds: Some(15),
+                logo_ms: Some(3000),
+                battery_low: Some(20),
+                battery_good: Some(50),
+                layout_us: Some(false),
+            },
+            staged: None,
+            fail_with: None,
+        }
+    }
+
+    fn state(&self) -> ds::SettingsState {
+        let values = self.staged.unwrap_or(self.values);
+        ds::SettingsState {
+            api_version: 1,
+            values: Some(values),
+            defaults: Some(values),
+            unsaved: self.staged.is_some(),
+            revision: values.encode_to_vec().iter().fold(17, |sum, byte| {
+                sum.wrapping_mul(31u32).wrapping_add((*byte).into())
+            }),
+        }
+    }
 }
 
 /// The sensor of the right half.
@@ -308,6 +353,51 @@ impl Keyboard {
         Some(Response::Settings(self.sensor.state()))
     }
 
+    fn display(&mut self, request: ds::request::RequestType) -> Option<ds::response::ResponseType> {
+        use ds::request::RequestType as Request;
+        let error = |code: ds::ErrorCode| {
+            Some(ds::response::ResponseType::Error(ds::ErrorResponse {
+                message: "error".into(),
+                code: code.into(),
+            }))
+        };
+        if self.locked && !matches!(request, Request::GetSettings(_)) {
+            return error(ds::ErrorCode::Locked);
+        }
+        match request {
+            Request::GetSettings(_) => {}
+            Request::Discard(_) => self.display.staged = None,
+            Request::Apply(apply) => {
+                let state = self.display.state();
+                let values = apply.values.unwrap();
+                if values.battery_low.is_some_and(|low| low > 50) {
+                    return error(ds::ErrorCode::InvalidArgument);
+                }
+                if state.unsaved {
+                    return error(ds::ErrorCode::UnsavedChanges);
+                }
+                if apply.expected_revision != Some(state.revision) {
+                    return error(ds::ErrorCode::Conflict);
+                }
+                if let Some(code) = self.display.fail_with {
+                    return error(code);
+                }
+                if self.lost == Lost::Request {
+                    return None;
+                }
+                self.applied += 1;
+                let old = &mut self.display.values;
+                old.auto_off_seconds = values.auto_off_seconds.or(old.auto_off_seconds);
+                old.logo_ms = values.logo_ms.or(old.logo_ms);
+                old.layout_us = values.layout_us.or(old.layout_us);
+                if self.lost == Lost::Response {
+                    return None;
+                }
+            }
+        }
+        Some(ds::response::ResponseType::Settings(self.display.state()))
+    }
+
     fn new() -> Self {
         let one = Some(pb::Ratio {
             numerator: 1,
@@ -338,6 +428,7 @@ impl Keyboard {
                 api_version: 1,
             },
             sensor: Sensor::new(),
+            display: Display::new(),
         }
     }
 
@@ -504,6 +595,8 @@ impl Keyboard {
                                     (TRACKBALL_INDEX, "rokibo__trackball"),
                                     (BEHAVIORS_INDEX, BEHAVIORS),
                                     (SENSOR_INDEX, SENSOR),
+                                    (DISPLAY_INDEX, ds::Settings::SUBSYSTEM),
+                                    (TOUCHPAD_INDEX, vt::Settings::SUBSYSTEM),
                                 ]
                                 .map(|(index, name)| custom::CustomSubsystemInfo {
                                     index,
@@ -540,6 +633,34 @@ impl Keyboard {
                         custom::response::ResponseType::Call(custom::CallResponse {
                             subsystem_index: SENSOR_INDEX,
                             payload: response.encode_to_vec(),
+                        })
+                    }
+                    custom::request::RequestType::Call(call)
+                        if matches!(call.subsystem_index, DISPLAY_INDEX | TOUCHPAD_INDEX) =>
+                    {
+                        if self.display.outdated {
+                            return Some(simple_error(meta::ErrorConditions::Generic));
+                        }
+                        let payload = if call.subsystem_index == DISPLAY_INDEX {
+                            let request = ds::Request::decode(call.payload.as_slice()).unwrap();
+                            let response_type = Some(self.display(request.request_type?)?);
+                            ds::Response { response_type }.encode_to_vec()
+                        } else {
+                            let request = vt::Request::decode(call.payload.as_slice()).unwrap();
+                            assert!(matches!(
+                                request.request_type?,
+                                vt::request::RequestType::GetSettings(_)
+                            ));
+                            let state = vt::SettingsState {
+                                api_version: 1,
+                                ..Default::default()
+                            };
+                            let response_type = Some(vt::response::ResponseType::Settings(state));
+                            vt::Response { response_type }.encode_to_vec()
+                        };
+                        custom::response::ResponseType::Call(custom::CallResponse {
+                            subsystem_index: call.subsystem_index,
+                            payload,
                         })
                     }
                     custom::request::RequestType::Call(call) => {
@@ -596,10 +717,12 @@ impl Keyboard {
 }
 
 fn unlock_required() -> studio::request_response::Subsystem {
+    simple_error(meta::ErrorConditions::UnlockRequired)
+}
+
+fn simple_error(condition: meta::ErrorConditions) -> studio::request_response::Subsystem {
     studio::request_response::Subsystem::Meta(meta::Response {
-        response_type: Some(meta::response::ResponseType::SimpleError(
-            meta::ErrorConditions::UnlockRequired.into(),
-        )),
+        response_type: Some(meta::response::ResponseType::SimpleError(condition.into())),
     })
 }
 
@@ -731,7 +854,13 @@ fn reads_the_device() {
     assert!(!session.locked().unwrap());
     assert_eq!(
         session.subsystems(),
-        [SENSOR, BEHAVIORS, "rokibo__trackball"]
+        [
+            SENSOR,
+            BEHAVIORS,
+            vt::Settings::SUBSYSTEM,
+            ds::Settings::SUBSYSTEM,
+            "rokibo__trackball"
+        ]
     );
     crate::info(&mut session, "test", true).unwrap();
     crate::get(&mut session, &[], false).unwrap();
@@ -1142,14 +1271,15 @@ fn checks_the_behavior_when_the_response_is_lost() {
 #[test]
 fn subsystems_number_their_errors_the_same_way() {
     for code in 0..=8 {
-        assert_eq!(
-            pb::ErrorCode::try_from(code).unwrap().as_str_name(),
-            rb::ErrorCode::try_from(code).unwrap().as_str_name()
-        );
-        assert_eq!(
-            pb::ErrorCode::try_from(code).unwrap().as_str_name(),
-            ps::ErrorCode::try_from(code).unwrap().as_str_name()
-        );
+        let name = pb::ErrorCode::try_from(code).unwrap().as_str_name();
+        for other in [
+            rb::ErrorCode::try_from(code).unwrap().as_str_name(),
+            ps::ErrorCode::try_from(code).unwrap().as_str_name(),
+            ds::ErrorCode::try_from(code).unwrap().as_str_name(),
+            vt::ErrorCode::try_from(code).unwrap().as_str_name(),
+        ] {
+            assert_eq!(other, name);
+        }
     }
 }
 
@@ -1299,4 +1429,151 @@ fn discards_unsaved_sensor_changes_only_when_told_to() {
     sensor(&mut keyboard, &["set", "--discard-unsaved", "cpi=800"]).unwrap();
     assert_eq!(keyboard.sensor.values.cpi, Some(800));
     assert_eq!(keyboard.sensor.values.rest1_sample_ms, Some(40));
+}
+
+fn local(keyboard: &mut Keyboard, args: &[&str]) -> Result<(), Kind> {
+    let Ok(cli) = Cli::try_parse_from([&["rokibo"], args].concat()) else {
+        return Err(Kind::Usage);
+    };
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    match &cli.command {
+        Command::Display(crate::DisplayCommand::Get { keys }) => {
+            crate::local_get(&mut session, keys, false)
+        }
+        Command::Display(crate::DisplayCommand::Set(args)) => {
+            crate::local_set(&mut session, args, false)
+        }
+        Command::Touchpad(crate::TouchpadCommand::Get { keys }) => {
+            crate::local_get(&mut session, keys, true)
+        }
+        _ => unreachable!(),
+    }
+    .map_err(|error| error.kind)
+}
+
+#[test]
+fn changes_the_display() {
+    let mut keyboard = Keyboard::new();
+    local(&mut keyboard, &["display", "get"]).unwrap();
+    local(
+        &mut keyboard,
+        &["display", "set", "logo_ms=0", "layout_us=true"],
+    )
+    .unwrap();
+    assert_eq!(keyboard.applied, 1);
+    assert_eq!(
+        keyboard.display.values,
+        ds::Settings {
+            logo_ms: Some(0),
+            layout_us: Some(true),
+            ..Display::new().values
+        }
+    );
+
+    for args in [
+        &["display", "set"][..],
+        &["display", "set", "logo_ms"],
+        &["display", "set", "logo_ms=-1"],
+        &["display", "set", "layout_us=1"],
+        &["display", "set", "zoom_counts=1"],
+        &["display", "get", "zoom_counts"],
+        &["display", "set", "logo_ms=1", "logo_ms=2"],
+        &["display", "set", "battery_low=60"],
+    ] {
+        assert_eq!(local(&mut keyboard, args), Err(Kind::Usage), "{args:?}");
+    }
+
+    // Reading works while the keyboard is locked.
+    keyboard.locked = true;
+    local(&mut keyboard, &["display", "get", "logo_ms"]).unwrap();
+    local(&mut keyboard, &["touchpad", "get"]).unwrap();
+    assert_eq!(
+        local(&mut keyboard, &["display", "set", "logo_ms=1"]),
+        Err(Kind::Locked)
+    );
+    assert_eq!(keyboard.applied, 1);
+}
+
+/// Every setting has to reach its own field.
+fn reads_back_each<S: Settings>() {
+    for key in crate::local::Key::<S>::all() {
+        let value = if S::SWITCHES.contains(&key.name) {
+            crate::sensor::Value::Switch(true)
+        } else {
+            crate::sensor::Value::Number(7)
+        };
+        let mut values = S::default();
+        values.assign(key.name, value);
+        let state = crate::local::State {
+            api_version: 1,
+            values,
+            unsaved: false,
+            revision: 0,
+        };
+        assert_eq!(
+            crate::local::to_json(&state, &crate::local::Key::all()),
+            serde_json::json!({ key.name: value.to_json() })
+        );
+    }
+}
+
+#[test]
+fn reads_back_each_display_and_touchpad_setting() {
+    reads_back_each::<ds::Settings>();
+    reads_back_each::<vt::Settings>();
+    assert_eq!(crate::local::Key::<ds::Settings>::all().len(), 5);
+    assert_eq!(crate::local::Key::<vt::Settings>::all().len(), 16);
+}
+
+#[test]
+fn reports_display_errors() {
+    let set = ["display", "set", "logo_ms=1"];
+    for (code, kind) in [
+        (ds::ErrorCode::StorageFailed, Kind::Failed),
+        (ds::ErrorCode::StateUnknown, Kind::Unknown),
+        (ds::ErrorCode::Conflict, Kind::Conflict),
+    ] {
+        let mut keyboard = Keyboard::new();
+        keyboard.display.fail_with = Some(code);
+        assert_eq!(local(&mut keyboard, &set), Err(kind));
+    }
+    let mut keyboard = Keyboard::new();
+    keyboard.lost = Lost::Response;
+    assert_eq!(local(&mut keyboard, &set), Ok(()));
+    assert_eq!(keyboard.applied, 1, "the request is not repeated");
+    let mut keyboard = Keyboard::new();
+    keyboard.lost = Lost::Request;
+    assert_eq!(local(&mut keyboard, &set), Err(Kind::Failed));
+
+    let mut keyboard = Keyboard::new();
+    keyboard.display.outdated = true;
+    assert_eq!(
+        local(&mut keyboard, &["display", "get"]),
+        Err(Kind::Refused)
+    );
+    assert_eq!(Kind::Refused.exit_code(), 1);
+    let mut session = Session::open(&mut keyboard).unwrap();
+    crate::info(&mut session, "test", true).unwrap();
+}
+
+#[test]
+fn discards_unsaved_display_changes_only_when_told_to() {
+    let mut keyboard = Keyboard::new();
+    keyboard.display.staged = Some(ds::Settings {
+        auto_off_seconds: Some(99),
+        ..keyboard.display.values
+    });
+    assert_eq!(
+        local(&mut keyboard, &["display", "set", "logo_ms=1"]),
+        Err(Kind::Conflict)
+    );
+    assert!(keyboard.display.staged.is_some());
+    local(
+        &mut keyboard,
+        &["display", "set", "--discard-unsaved", "logo_ms=1"],
+    )
+    .unwrap();
+    assert_eq!(keyboard.display.values.logo_ms, Some(1));
+    assert_eq!(keyboard.display.values.auto_off_seconds, Some(15));
 }

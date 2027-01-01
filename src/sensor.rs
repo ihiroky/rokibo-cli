@@ -75,7 +75,7 @@ pub enum Value {
 }
 
 impl Value {
-    fn to_json(self) -> serde_json::Value {
+    pub fn to_json(self) -> serde_json::Value {
         match self {
             Value::Number(number) => number.into(),
             Value::Switch(on) => on.into(),
