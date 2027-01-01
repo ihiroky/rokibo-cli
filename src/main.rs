@@ -1,6 +1,7 @@
 mod behavior;
 mod error;
 mod keys;
+mod local;
 mod proto;
 mod sensor;
 mod session;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 use serialport::{SerialPort, SerialPortType};
 
-use error::{Error, Result};
+use error::{Error, Kind, Result};
 use session::{Port, Session};
 use trackball::{Assignment, Key};
 
@@ -32,6 +33,8 @@ const PRODUCT: &str = "rokibo";
   rokibo get
   rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=6
   rokibo sensor set cpi=1200
+  rokibo display set auto_off_seconds=30
+  rokibo touchpad set scroll_scale_percent=300
   rokibo behavior list
   rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS"
 )]
@@ -61,6 +64,12 @@ enum Command {
     /// ボールのセンサー（CPI、省電力）を参照・変更します。ロックの解除が必要です
     #[command(subcommand)]
     Sensor(SensorCommand),
+    /// IPS 付きドングルの画面の設定を参照・変更します。参照はロック中でも使えます
+    #[command(subcommand)]
+    Display(DisplayCommand),
+    /// ボールで行うスクロール、ズーム、スワイプの設定を参照・変更します。参照はロック中でも使えます
+    #[command(subcommand)]
+    Touchpad(TouchpadCommand),
     /// キー動作（Hold-Tap、Tap Dance、Mod-Morph）を参照・変更します。ロックの解除が必要です
     #[command(subcommand)]
     Behavior(BehaviorCommand),
@@ -96,6 +105,73 @@ enum SensorCommand {
         discard_unsaved: bool,
     },
 }
+
+#[derive(Args)]
+struct LocalSetArgs<S: local::Settings> {
+    #[arg(value_name = "KEY=VALUE", required = true)]
+    assignments: Vec<local::Assignment<S>>,
+    #[command(flatten)]
+    unlock: Unlock,
+    /// 保存していない変更が残っていたら、破棄してから変更します。
+    /// ほかのアプリで変えた、同じ画面の全設定が対象です
+    #[arg(long)]
+    discard_unsaved: bool,
+}
+
+#[derive(Subcommand)]
+enum DisplayCommand {
+    /// 設定を KEY=VALUE の形で表示します
+    Get {
+        /// 表示する設定。省略するとすべて表示します
+        #[arg(value_name = "KEY")]
+        keys: Vec<local::Key<proto::display::Settings>>,
+    },
+    /// 設定を変更して保存します。失敗したら、何も変更しません
+    #[command(after_help = DISPLAY_HELP)]
+    Set(LocalSetArgs<proto::display::Settings>),
+}
+
+#[derive(Subcommand)]
+enum TouchpadCommand {
+    /// 設定を KEY=VALUE の形で表示します
+    Get {
+        /// 表示する設定。省略するとすべて表示します
+        #[arg(value_name = "KEY")]
+        keys: Vec<local::Key<proto::virtual_touchpad::Settings>>,
+    },
+    /// 設定を変更して保存します。失敗したら、何も変更しません
+    #[command(after_help = TOUCHPAD_HELP)]
+    Set(LocalSetArgs<proto::virtual_touchpad::Settings>),
+}
+
+const DISPLAY_HELP: &str = "\
+設定:
+  auto_off_seconds  操作がないときに消灯するまでの秒数。0〜86400、0で消灯しない
+  logo_ms           起動時にロゴを表示する時間（ミリ秒）。0〜60000。次の起動から反映します
+  battery_low       電池残量を黄で表示する下限（%）。1〜100
+  battery_good      電池残量を緑で表示する下限（%）。battery_low〜100
+  layout_us         キー表示を US 配列にする。false は JIS 配列。本体の KEY1 でも変わります";
+
+const TOUCHPAD_HELP: &str = "\
+感度と向き:
+  scroll_scale_percent  スクロールの感度（%）。1〜10000
+  swipe_scale_percent   スワイプの感度（%）。1〜10000
+  zoom_counts           ズームに必要なボールの移動量。50〜20000、小さいほど速い
+  invert_x、invert_y、invert_zoom
+                        左右、上下、ズームの向きを反転する。true または false
+触れ始めと離した後:
+  start_threshold       動き始めのしきい値（0.01 mm）。0〜10000
+  min_contact_ms        最短の接触時間。0〜10000
+  settle_ms             離した後に静止を待つ時間。0〜10000
+  settle_max_ms         静止を待つ時間の上限。0〜60000
+慣性:
+  coast_speed           慣性が始まる速さ（mm/s）。0〜2000
+  coast_drop_percent    減速とみなす割合（%）。0〜100
+  coast_boost_percent   慣性の強さ（%）。0〜1000
+  coast_stop            ボールの揺れを無視する範囲（0.01 mm）。0〜10000
+  coast_ms              慣性スクロールを止めるまでの時間。0〜60000、0でパソコンに任せる
+  inertia_ms            慣性が続くとみなす時間。0〜60000
+_ms の単位はミリ秒です。変更は次のタッチパッド操作から反映します。";
 
 const SENSOR_HELP: &str = "\
 設定:
@@ -235,6 +311,10 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Get { keys } => get(&mut session, keys, cli.json),
         Command::Set(args) => set(&mut session, args, cli.json),
         Command::Sensor(command) => sensor(&mut session, command, cli.json),
+        Command::Display(DisplayCommand::Get { keys }) => local_get(&mut session, keys, cli.json),
+        Command::Display(DisplayCommand::Set(args)) => local_set(&mut session, args, cli.json),
+        Command::Touchpad(TouchpadCommand::Get { keys }) => local_get(&mut session, keys, cli.json),
+        Command::Touchpad(TouchpadCommand::Set(args)) => local_set(&mut session, args, cli.json),
         Command::Behavior(command) => behavior(&mut session, command, cli.json),
     }
 }
@@ -291,6 +371,8 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
     } else {
         None
     };
+    let display_api = local_api::<proto::display::Settings, P>(session)?;
+    let touchpad_api = local_api::<proto::virtual_touchpad::Settings, P>(session)?;
     if json {
         print_json(&serde_json::json!({
             "port": path,
@@ -298,6 +380,8 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
             "locked": locked,
             "trackball_api_version": api,
             "behaviors_api_version": behaviors_api,
+            "display_api_version": display_api,
+            "touchpad_api_version": touchpad_api,
             "subsystems": session.subsystems(),
         }));
         return Ok(());
@@ -319,6 +403,12 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
     };
     println!("トラックボール: {}", support(api));
     println!("キー動作: {}", support(behaviors_api));
+    let local_support = |api| match api {
+        Some(0) => "ファームウェアの更新が必要".to_owned(),
+        api => support(api),
+    };
+    println!("ディスプレイ: {}", local_support(display_api));
+    println!("タッチパッド: {}", local_support(touchpad_api));
     println!("サブシステム: {}", session.subsystems().join(", "));
     Ok(())
 }
@@ -395,6 +485,56 @@ fn sensor<P: Port>(session: &mut Session<P>, command: &SensorCommand, json: bool
         eprintln!("注意: 保存していない変更を含みます。");
     }
     Ok(())
+}
+
+fn local_get<S: local::Settings, P: Port>(
+    session: &mut Session<P>,
+    keys: &[local::Key<S>],
+    json: bool,
+) -> Result<()> {
+    let state = local::get(session)?;
+    if keys.is_empty() {
+        print_local(&state, &local::Key::all(), json);
+    } else {
+        print_local(&state, keys, json);
+    }
+    Ok(())
+}
+
+fn local_set<S: local::Settings, P: Port>(
+    session: &mut Session<P>,
+    args: &LocalSetArgs<S>,
+    json: bool,
+) -> Result<()> {
+    local::check(&args.assignments)?;
+    require_unlock(session, &args.unlock)?;
+    let state = local::set(session, &args.assignments, args.discard_unsaved)?;
+    let keys: Vec<_> = args.assignments.iter().map(|a| a.key.clone()).collect();
+    print_local(&state, &keys, json);
+    Ok(())
+}
+
+fn print_local<S: local::Settings>(state: &local::State<S>, keys: &[local::Key<S>], json: bool) {
+    if json {
+        print_json(&local::to_json(state, keys));
+    } else {
+        print!("{}", local::to_text(state, keys));
+    }
+    if state.unsaved {
+        eprintln!("注意: 保存していない変更を含みます。");
+    }
+}
+
+/// The API version, 0 if the firmware is too old, or `None` without these settings.
+fn local_api<S: local::Settings, P: Port>(session: &mut Session<P>) -> Result<Option<u32>> {
+    if !session.has(S::SUBSYSTEM) {
+        return Ok(None);
+    }
+    match local::get::<S, P>(session) {
+        Ok(state) => Ok(Some(state.api_version)),
+        Err(error) if error.kind == Kind::Refused => Ok(Some(0)),
+        Err(error) => Err(error),
+    }
 }
 
 fn behavior<P: Port>(

@@ -309,7 +309,7 @@ fn simple_error(response: meta::Response) -> Error {
         Ok(Condition::RpcNotFound) => Error::failed("このファームウェアは操作に対応していません。"),
         Ok(Condition::MsgDecodeFailed) => Error::failed("機器が要求を読み取れませんでした。"),
         Ok(Condition::MsgEncodeFailed) => Error::failed("機器が応答を生成できませんでした。"),
-        _ => Error::failed("機器が操作を拒否しました。"),
+        _ => Error::new(Kind::Refused, "機器が操作を拒否しました。"),
     }
 }
 

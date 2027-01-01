@@ -1,7 +1,7 @@
 # rokibo
 
 Rokibo の設定を、USB 接続したコマンドラインから参照・変更します。
-現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）です。
+現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）です。
 
 ## インストール
 
@@ -23,7 +23,7 @@ rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=5,6
 rokibo set --wait-unlock trackball.scroll_scale=3/2
 ```
 
-- トラックボールの参照は Studio がロックされていても使えます。変更と、センサーとキー動作の参照・変更にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
+- トラックボール、ディスプレイ、タッチパッドの参照は Studio がロックされていても使えます。変更と、センサーとキー動作の参照・変更にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
 - 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。
 - ほかのアプリの保存していない変更が機器に残っていると、`set` は何も変更せずに終わります。`--discard-unsaved` を付けると、残っている変更を破棄してから保存します。
 - `get` の出力は、そのまま `set` の引数に使えます。
@@ -46,6 +46,22 @@ rokibo sensor set rest1_sample_ms=50 rest1_downshift_ms=6000
 - `--discard-unsaved` は、センサーの保存していない変更をすべて破棄します。
 
 設定の一覧は `rokibo sensor set --help` にあります。ドングルと右側の両方に、[zmk-config-rokibo_rev2#48](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/48) 以降のファームウェアが必要です。
+
+### ディスプレイとタッチパッド
+
+```sh
+rokibo display get
+rokibo display set auto_off_seconds=30 battery_low=15
+rokibo touchpad get scroll_scale_percent
+rokibo touchpad set scroll_scale_percent=300 invert_y=false
+```
+
+- 1回の `set` に書いた設定をまとめて保存します。1つでも失敗したら、どれも変更しません。
+- `display` は IPS 付きドングルの画面の設定です。`logo_ms` は次の起動から、ほかの設定はすぐに反映します。
+- `touchpad` は、ボールで行うスクロール、ズーム、スワイプの設定です。次の操作から反映します。
+- `--discard-unsaved` は、対象のディスプレイまたはタッチパッドの、保存していない変更をすべて破棄します。
+
+設定の一覧は `rokibo display set --help` と `rokibo touchpad set --help` にあります。[zmk-config-rokibo_rev2#49](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/49) 以降のファームウェアが必要です。
 
 ### キー動作
 

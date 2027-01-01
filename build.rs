@@ -5,6 +5,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("studio.proto", "proto/zmk"),
         ("trackball.proto", "proto/rokibo"),
         ("runtime_behaviors.proto", "proto/ihiroky"),
+        ("display.proto", "proto/rokibo"),
+        ("virtual_touchpad.proto", "proto/ihiroky"),
         ("pmw3610.proto", "proto/cormoran"),
     ] {
         prost_build::compile_fds(protox::compile([file], [include])?)?;

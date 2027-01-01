@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::proto::trackball::ErrorCode as Code;
 
-/// The discriminant is the exit code, except for `Timeout`. clap uses 2 for invalid arguments.
+/// The discriminant is the exit code, except for `Timeout` and `Refused`. clap uses 2 for invalid arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Failed = 1,
@@ -14,13 +14,15 @@ pub enum Kind {
     Unknown = 5,
     /// No response to a request.
     Timeout,
+    /// ZMK Studio refused the request without a reason.
+    Refused,
 }
 
 impl Kind {
     pub fn exit_code(self) -> u8 {
         match self {
             // `set` has already turned a timeout that matters into another kind.
-            Kind::Timeout => Kind::Failed as u8,
+            Kind::Timeout | Kind::Refused => Kind::Failed as u8,
             kind => kind as u8,
         }
     }
