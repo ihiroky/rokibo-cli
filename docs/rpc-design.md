@@ -231,9 +231,9 @@ ZMK 本体に新しいパッチは当てない。
 
 ### 進め方
 
-1. 項目1: CLI と Studio（2027-01-01 実装済み。ihiroky/rokibo-studio の `feat/discard-unsaved`）
-2. 項目5と、項目4のうち `cormoran_rip`: どちらも使用中のフォークの変更なので、実機確認を1回で済ませる（2027-01-01 実装済み、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-input-processor の `feat/lock-and-reset`。右手側 central の実機は未確認）
-3. 項目2と項目3: キー動作の `Apply` として実装する（ファームウェアと Studio を実装し、IPS 付きドングルの実機で確認済み。ihiroky/zmk-module-runtime-behaviors と ihiroky/rokibo-studio の手元のブランチ `feat/apply`、`feat/behavior-apply`）。CLI のキー動作コマンドは未着手
+1. 項目1: CLI と Studio（2027-01-01 完了。ihiroky/rokibo-studio#21）
+2. 項目5と、項目4のうち `cormoran_rip`: どちらも使用中のフォークの変更なので、実機確認を1回で済ませる（2027-01-01 完了、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-input-processor#6。右手側 central の実機は未確認）
+3. 項目2と項目3: キー動作の `Apply` として実装する（ファームウェアと Studio は2027-01-01 完了、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-behaviors#2、ihiroky/rokibo-studio#22）。CLI のキー動作コマンドは未着手
 4. CPI など、コンボ、マクロ。項目4の残りもここで行う
 
 ## 実装の順序
@@ -248,9 +248,11 @@ ZMK 本体に新しいパッチは当てない。
 
 cormoran の各モジュールの変更は、`ihiroky` のフォーク上に実装して実機で確認する。上流への提案は、確認が済んでから検討する（2027-01-01 決定）。
 
-## 未決事項
+## 決定事項
 
-| 項目 | 推奨 |
-| --- | --- |
-| `.proto` の置き場所 | 各モジュールを正とし、CLI は `west.yml` の固定版から取り込む |
-| 旧手順を Studio から外す時期 | `Apply` 対応版の公開後に決める |
+2027-01-01 に決めた。
+
+- `.proto` は各モジュールを正とし、CLI は `west.yml` の固定版から取り込む。
+- Studio は、`Apply` がある設定では旧手順を持たない。`Apply` のないファームウェアでは、更新を案内する。残りの設定も、`Apply` に対応した時点で旧手順を外す。
+- CLI の `--json` は、値を元の型で出力する。倍率は数値、レイヤーは番号の配列とする。
+- CLI は GitHub の公開リポジトリに置く。

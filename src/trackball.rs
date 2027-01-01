@@ -1,5 +1,6 @@
 //! Settings of the `rokibo__trackball` subsystem.
 
+use std::fmt;
 use std::str::FromStr;
 
 use crate::error::{Error, Kind, Result};
@@ -146,24 +147,55 @@ fn format_ratio(ratio: &pb::Ratio) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+fn layer_ids(mask: u32) -> impl Iterator<Item = u32> {
+    (0..32).filter(move |layer| mask & (1 << layer) != 0)
+}
+
 fn format_layers(mask: u32) -> String {
     if mask == 0 {
         return "none".to_owned();
     }
-    let layers: Vec<_> = (0..32)
-        .filter(|layer| mask & (1 << layer) != 0)
-        .map(|layer| layer.to_string())
-        .collect();
+    let layers: Vec<_> = layer_ids(mask).map(|layer| layer.to_string()).collect();
     layers.join(",")
 }
 
+/// Displayed in the form that `set` accepts.
+pub enum Value {
+    Ratio(pb::Ratio),
+    Layers(u32),
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&match self {
+            Value::Ratio(ratio) => format_ratio(ratio),
+            Value::Layers(mask) => format_layers(*mask),
+        })
+    }
+}
+
+impl Value {
+    /// A number, rounded for ratios such as 1/3, or an array of layer IDs.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Value::Ratio(ratio) if ratio.numerator % ratio.denominator.max(1) == 0 => {
+                (ratio.numerator / ratio.denominator.max(1)).into()
+            }
+            Value::Ratio(ratio) => {
+                (f64::from(ratio.numerator) / f64::from(ratio.denominator)).into()
+            }
+            Value::Layers(mask) => layer_ids(*mask).collect(),
+        }
+    }
+}
+
 /// `None` if the firmware does not report the setting.
-pub fn value(info: &pb::Info, key: Key) -> Option<String> {
+pub fn value(info: &pb::Info, key: Key) -> Option<Value> {
     let config = info.config.as_ref()?;
     match key {
-        Key::Sensitivity => config.pointer_scale.as_ref().map(format_ratio),
-        Key::ScrollScale => config.scroll_scale.as_ref().map(format_ratio),
-        Key::ScrollLayers => Some(format_layers(config.scroll_layers)),
+        Key::Sensitivity => config.pointer_scale.map(Value::Ratio),
+        Key::ScrollScale => config.scroll_scale.map(Value::Ratio),
+        Key::ScrollLayers => Some(Value::Layers(config.scroll_layers)),
     }
 }
 

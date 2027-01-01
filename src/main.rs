@@ -235,19 +235,27 @@ fn wait_unlock<P: Port>(session: &mut Session<P>, limit: Duration) -> Result<()>
 }
 
 fn print_settings(info: &proto::trackball::Info, keys: &[Key], json: bool) {
-    let values = keys
-        .iter()
-        .filter_map(|key| Some((key.name(), trackball::value(info, *key)?)));
     if json {
-        let values: serde_json::Map<_, _> = values
-            .map(|(name, value)| (name.to_owned(), value.into()))
-            .collect();
-        print_json(&values.into());
-    } else {
-        for (name, value) in values {
-            println!("{name}={value}");
+        print_json(&settings_json(info, keys));
+        return;
+    }
+    for key in keys {
+        if let Some(value) = trackball::value(info, *key) {
+            println!("{}={value}", key.name());
         }
     }
+}
+
+fn settings_json(info: &proto::trackball::Info, keys: &[Key]) -> serde_json::Value {
+    keys.iter()
+        .filter_map(|key| {
+            Some((
+                key.name().to_owned(),
+                trackball::value(info, *key)?.to_json(),
+            ))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 fn print_json(value: &serde_json::Value) {

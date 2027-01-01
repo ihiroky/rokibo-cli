@@ -27,6 +27,7 @@ rokibo set --wait-unlock trackball.scroll_scale=3/2
 - 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。
 - ほかのアプリの保存していない変更が機器に残っていると、`set` は何も変更せずに終わります。`--discard-unsaved` を付けると、残っている変更を破棄してから保存します。
 - `get` の出力は、そのまま `set` の引数に使えます。
+- `--json` では、倍率を数値、レイヤーを番号の配列で出力します。`1/3` のように小数で表し切れない倍率は近似値になります。
 - 設定は接続した機器に保存します。右側 central とドングルの値は別々です。
 
 変更には、`rokibo__trackball` の `Apply` に対応したファームウェア（[zmk-config-rokibo_rev2#45](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/45) 以降）が必要です。それより古いファームウェアでは、スクロールレイヤーの参照だけに対応します。

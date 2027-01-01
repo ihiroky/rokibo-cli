@@ -312,6 +312,35 @@ fn reads_the_device() {
 }
 
 #[test]
+fn prints_json_with_matching_types() {
+    let mut keyboard = Keyboard::new();
+    keyboard.config.pointer_scale = ratio(3, 2);
+    keyboard.config.scroll_layers = 0b110_0000;
+    let mut session = Session::open(&mut keyboard).unwrap();
+    let info = crate::trackball::get(&mut session).unwrap();
+    assert_eq!(
+        crate::settings_json(&info, &crate::Key::ALL),
+        serde_json::json!({
+            "trackball.sensitivity": 1.5,
+            "trackball.scroll_scale": 1,
+            "trackball.scroll_layers": [5, 6],
+        })
+    );
+    let json = |numerator, denominator| {
+        crate::trackball::Value::Ratio(pb::Ratio {
+            numerator,
+            denominator,
+        })
+        .to_json()
+    };
+    assert_eq!(json(1, 3).as_f64(), Some(1.0 / 3.0));
+    assert_eq!(
+        crate::trackball::Value::Layers(0).to_json(),
+        serde_json::json!([])
+    );
+}
+
+#[test]
 fn sets_only_the_given_values() {
     let mut keyboard = Keyboard::new();
     set(
