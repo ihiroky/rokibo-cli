@@ -1,7 +1,7 @@
 # rokibo
 
 Rokibo の設定を、USB 接続したコマンドラインから参照・変更します。
-現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤーです。
+現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤーと、キー動作（Hold-Tap、Tap Dance、Mod-Morph）です。
 
 ## インストール
 
@@ -23,20 +23,45 @@ rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=5,6
 rokibo set --wait-unlock trackball.scroll_scale=3/2
 ```
 
-- 参照は Studio がロックされていても使えます。変更にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
+- トラックボールの参照は Studio がロックされていても使えます。変更と、キー動作の参照・変更にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
 - 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。
 - ほかのアプリの保存していない変更が機器に残っていると、`set` は何も変更せずに終わります。`--discard-unsaved` を付けると、残っている変更を破棄してから保存します。
 - `get` の出力は、そのまま `set` の引数に使えます。
 - `--json` では、倍率を数値、レイヤーを番号の配列で出力します。`1/3` のように小数で表し切れない倍率は近似値になります。
 - 設定は接続した機器に保存します。右側 central とドングルの値は別々です。
 
-変更には、`rokibo__trackball` の `Apply` に対応したファームウェア（[zmk-config-rokibo_rev2#45](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/45) 以降）が必要です。それより古いファームウェアでは、スクロールレイヤーの参照だけに対応します。
+トラックボールの変更には、`rokibo__trackball` の `Apply` に対応したファームウェア（[zmk-config-rokibo_rev2#45](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/45) 以降）が必要です。それより古いファームウェアでは、スクロールレイヤーの参照だけに対応します。
+
+### キー動作
+
+```sh
+rokibo behavior list
+rokibo behavior get tap-dance:0
+rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS
+rokibo behavior add mod-morph:0 normal=key:BSPC morph=key:DEL mods=LSHFT,RSHFT
+rokibo behavior set "Mod-Tap" tapping_term_ms=180 flavor=balanced
+rokibo behavior reset tap-dance:0
+```
+
+- Tap Dance と Mod-Morph は `tap-dance:0` のように番号で、Hold-Tap は名前で指定します。同じ名前が複数あるときは、表示される `#39` のような番号を使います。
+- キーは `key:LSHFT+N2` のように [ZMK のキー名](https://zmk.dev/docs/keymaps/list-of-keycodes)で、ほかの動作は `"Momentary Layer:1"` のように名前と引数で指定します。
+- `EXCL` などの記号名も使えます。入力される文字はパソコンの配列で変わるため、表示は `LSHFT+N1` の形です。
+- 1回のコマンドで変えるのは1件です。書いた設定をまとめて保存し、書かなかった設定は変えません。
+- `add` は空いている番号にだけ作成します。削除した番号がキーマップに残っていると、そのキーが新しい定義で動きます。
+- `reset` は Tap Dance と Mod-Morph の定義を削除し、Hold-Tap を初期設定に戻します。
+- `get` の出力は1行が `set` の引数1つです。空白を含むので、ほかの動作に写すときは `rokibo behavior get tap-dance:0 | tr '\n' '\0' | xargs -0 rokibo behavior add tap-dance:1` のように渡します。
+- 作った定義をキーに割り当てるには Studio を使います。
+- `--discard-unsaved` は、すべてのキー動作の保存していない変更を破棄します。
+
+設定の一覧は `rokibo behavior set --help` にあります。キー動作の変更には、[zmk-config-rokibo_rev2#47](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/47) 以降のファームウェアが必要です。
+
+### 終了コード
 
 終了コードは `rokibo --help` を参照してください。
 
 ## 開発
 
-`proto/` は各モジュールからの写しです。`zmk-config-rokibo_rev2` の west ワークスペースを更新したあと、次のコマンドで取り込みます。
+`proto/` は各モジュールからの写しです。`zmk-config-rokibo_rev2` の west ワークスペースを更新したあと、次のコマンドで取り込みます。C コンパイラが必要です。
 
 ```sh
 scripts/sync-proto.sh ../zmk-config-rokibo_rev2

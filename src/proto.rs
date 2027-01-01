@@ -25,3 +25,7 @@ pub mod zmk {
 pub mod trackball {
     include!(concat!(env!("OUT_DIR"), "/rokibo.trackball.rs"));
 }
+
+pub mod runtime_behaviors {
+    include!(concat!(env!("OUT_DIR"), "/ihiroky.runtime_behaviors.rs"));
+}

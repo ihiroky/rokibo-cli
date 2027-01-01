@@ -1,19 +1,30 @@
 //! Runs the commands against a simulated keyboard.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
 use prost::Message;
 
+use crate::behavior::SUBSYSTEM as BEHAVIORS;
 use crate::error::Kind;
+use crate::proto::runtime_behaviors as rb;
 use crate::proto::trackball as pb;
-use crate::proto::zmk::{core, custom, meta, studio};
+use crate::proto::zmk::{behaviors, core, custom, meta, studio};
 use crate::session::{Deframer, Session, frame};
 use crate::{Cli, Command, SetArgs};
 
 const TRACKBALL_INDEX: u32 = 7;
+const BEHAVIORS_INDEX: u32 = 9;
+
+const KEY_PRESS: u32 = 1;
+const LAYER: u32 = 2;
+const MOD_TAP: u32 = 3;
+const SPARE: u32 = 4;
+const TAP_DANCE: u32 = 5;
+const MOD_MORPH: u32 = 6;
+const STICKY_KEY: u32 = 7;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Lost {
@@ -35,6 +46,96 @@ struct Keyboard {
     lost: Lost,
     fail_with: Option<pb::ErrorCode>,
     applied: u32,
+    behaviors: Behaviors,
+}
+
+/// The rules and name by behavior and definition ID.
+type Stored = BTreeMap<(u32, u32), (Option<rb::Rules>, String)>;
+
+struct Behaviors {
+    /// Display names that differ from the usual ones.
+    names: BTreeMap<u32, &'static str>,
+    stored: Stored,
+    staged: Stored,
+    api_version: u32,
+}
+
+fn key(param1: u32) -> rb::Binding {
+    rb::Binding {
+        behavior_id: KEY_PRESS,
+        param1,
+        param2: 0,
+    }
+}
+
+fn hold_tap() -> rb::HoldTap {
+    rb::HoldTap {
+        tapping_term_ms: 200,
+        quick_tap_ms: 150,
+        require_prior_idle_ms: -1,
+        hold_behavior_id: KEY_PRESS,
+        tap_behavior_id: KEY_PRESS,
+        ..Default::default()
+    }
+}
+
+impl Behaviors {
+    fn state(&self, id: (u32, u32)) -> rb::Behavior {
+        let staged = self.staged.get(&id);
+        let value = staged.or(self.stored.get(&id));
+        let default = [MOD_TAP, SPARE].contains(&id.0).then(|| rb::Rules {
+            kind: Some(rb::rules::Kind::HoldTap(hold_tap())),
+        });
+        let mut state = rb::Behavior {
+            behavior_id: id.0,
+            definition_id: id.1,
+            customized: value.is_some(),
+            unsaved: staged.is_some(),
+            fixed_bindings: id.0 == MOD_TAP,
+            rules: value.and_then(|(rules, _)| rules.clone()).or(default),
+            name: value.map_or_else(String::new, |(_, name)| name.clone()),
+            revision: 0,
+        };
+        state.revision = state.encode_to_vec().iter().fold(17, |sum, byte| {
+            sum.wrapping_mul(31u32).wrapping_add((*byte).into())
+        });
+        state
+    }
+
+    fn details(&self, id: u32) -> behaviors::GetBehaviorDetailsResponse {
+        use behaviors::behavior_parameter_value_description::ValueType;
+        let parameter = |value_type| behaviors::BehaviorParameterValueDescription {
+            name: String::new(),
+            value_type: Some(value_type),
+        };
+        let param1 = match id {
+            KEY_PRESS | STICKY_KEY => vec![parameter(ValueType::HidUsage(Default::default()))],
+            LAYER => vec![parameter(ValueType::LayerId(Default::default()))],
+            _ => vec![],
+        };
+        let name = match id {
+            KEY_PRESS => "Key Press",
+            LAYER => "Momentary Layer",
+            MOD_TAP => "Mod-Tap",
+            SPARE => "Runtime Hold-Tap 1",
+            TAP_DANCE => "Runtime Tap Dance",
+            MOD_MORPH => "Runtime Mod-Morph",
+            _ => "Sticky Key",
+        };
+        behaviors::GetBehaviorDetailsResponse {
+            id,
+            display_name: (*self.names.get(&id).unwrap_or(&name)).into(),
+            metadata: vec![behaviors::BehaviorBindingParametersSet {
+                param1,
+                param2: vec![],
+            }],
+        }
+    }
+
+    fn defined(&self, behavior_id: u32) -> Vec<u32> {
+        let ids = self.stored.keys().filter(|(id, _)| *id == behavior_id);
+        ids.map(|(_, definition)| *definition).collect()
+    }
 }
 
 impl Keyboard {
@@ -61,6 +162,12 @@ impl Keyboard {
             lost: Lost::Nothing,
             fail_with: None,
             applied: 0,
+            behaviors: Behaviors {
+                names: BTreeMap::new(),
+                stored: BTreeMap::new(),
+                staged: BTreeMap::new(),
+                api_version: 1,
+            },
         }
     }
 
@@ -124,6 +231,74 @@ impl Keyboard {
         (self.lost != Lost::Response).then(|| self.info())
     }
 
+    fn behaviors(
+        &mut self,
+        request: rb::request::RequestType,
+    ) -> Option<rb::response::ResponseType> {
+        use rb::request::RequestType as Request;
+        use rb::response::ResponseType as Response;
+        let error = |code: rb::ErrorCode| {
+            Some(Response::Error(rb::ErrorResponse {
+                message: "error".into(),
+                code: code.into(),
+            }))
+        };
+        let set = |behavior_id, kind: rb::DefinitionKind, max_bindings| rb::DefinitionSet {
+            behavior_id,
+            kind: kind.into(),
+            max_definitions: 16,
+            max_bindings,
+            definition_ids: self.behaviors.defined(behavior_id),
+        };
+        let apply = match request {
+            Request::ListBehaviors(_) => {
+                return Some(Response::ListBehaviors(rb::ListBehaviorsResponse {
+                    behavior_ids: vec![MOD_TAP, SPARE],
+                    definition_sets: vec![
+                        set(MOD_MORPH, rb::DefinitionKind::ModMorph, 0),
+                        set(TAP_DANCE, rb::DefinitionKind::TapDance, 5),
+                    ],
+                    api_version: self.behaviors.api_version,
+                }));
+            }
+            Request::GetBehavior(get) => {
+                let id = (get.behavior_id, get.definition_id);
+                return Some(Response::Behavior(self.behaviors.state(id)));
+            }
+            Request::Discard(_) => {
+                self.behaviors.staged.clear();
+                return Some(Response::Status(rb::StatusResponse {}));
+            }
+            Request::Apply(apply) => apply,
+            other => panic!("unexpected request {other:?}"),
+        };
+        let id = (apply.behavior_id, apply.definition_id);
+        let current = self.behaviors.state(id);
+        if self.locked {
+            return error(rb::ErrorCode::Locked);
+        }
+        if current.unsaved {
+            return error(rb::ErrorCode::UnsavedChanges);
+        }
+        if apply.expected_revision != Some(current.revision) {
+            return error(rb::ErrorCode::Conflict);
+        }
+        if self.lost == Lost::Request {
+            return None;
+        }
+        self.applied += 1;
+        if apply.reset {
+            self.behaviors.stored.remove(&id);
+        } else {
+            let value = (
+                apply.rules.or(current.rules),
+                apply.name.unwrap_or(current.name),
+            );
+            self.behaviors.stored.insert(id, value);
+        }
+        (self.lost != Lost::Response).then(|| Response::Behavior(self.behaviors.state(id)))
+    }
+
     fn answer(&mut self, request: studio::Request) -> Option<studio::request_response::Subsystem> {
         use studio::request::Subsystem as Request;
         use studio::request_response::Subsystem as Response;
@@ -155,13 +330,31 @@ impl Keyboard {
                     custom::request::RequestType::ListCustomSubsystems(_) => {
                         custom::response::ResponseType::ListCustomSubsystems(
                             custom::ListCustomSubsystemResponse {
-                                subsystems: vec![custom::CustomSubsystemInfo {
-                                    index: TRACKBALL_INDEX,
-                                    identifier: "rokibo__trackball".into(),
+                                subsystems: [
+                                    (TRACKBALL_INDEX, "rokibo__trackball"),
+                                    (BEHAVIORS_INDEX, BEHAVIORS),
+                                ]
+                                .map(|(index, name)| custom::CustomSubsystemInfo {
+                                    index,
+                                    identifier: name.into(),
                                     ui_url: vec![],
-                                }],
+                                })
+                                .into(),
                             },
                         )
+                    }
+                    custom::request::RequestType::Call(call)
+                        if call.subsystem_index == BEHAVIORS_INDEX =>
+                    {
+                        let request = rb::Request::decode(call.payload.as_slice()).unwrap();
+                        assert!(call.payload.len() <= 192);
+                        let response = rb::Response {
+                            response_type: Some(self.behaviors(request.request_type?)?),
+                        };
+                        custom::response::ResponseType::Call(custom::CallResponse {
+                            subsystem_index: BEHAVIORS_INDEX,
+                            payload: response.encode_to_vec(),
+                        })
                     }
                     custom::request::RequestType::Call(call) => {
                         assert_eq!(call.subsystem_index, TRACKBALL_INDEX);
@@ -185,6 +378,22 @@ impl Keyboard {
                     }
                 };
                 Some(Response::Custom(custom::Response {
+                    response_type: Some(response_type),
+                }))
+            }
+            Request::Behaviors(request) if !self.locked => {
+                use behaviors::{request::RequestType, response::ResponseType};
+                let response_type = match request.request_type? {
+                    RequestType::ListAllBehaviors(_) => {
+                        ResponseType::ListAllBehaviors(behaviors::ListAllBehaviorsResponse {
+                            behaviors: (KEY_PRESS..=STICKY_KEY).collect(),
+                        })
+                    }
+                    RequestType::GetBehaviorDetails(get) => {
+                        ResponseType::GetBehaviorDetails(self.behaviors.details(get.behavior_id))
+                    }
+                };
+                Some(Response::Behaviors(behaviors::Response {
                     response_type: Some(response_type),
                 }))
             }
@@ -289,13 +498,20 @@ fn arguments_are_consistent() {
         );
     }
     assert!(Cli::try_parse_from(["rokibo", "set"]).is_err());
-    assert_eq!(set_args(&["trackball.sensitivity=1"]).wait_unlock, None);
     assert_eq!(
-        set_args(&["--wait-unlock", "trackball.sensitivity=1"]).wait_unlock,
+        set_args(&["trackball.sensitivity=1"]).unlock.wait_unlock,
+        None
+    );
+    assert_eq!(
+        set_args(&["--wait-unlock", "trackball.sensitivity=1"])
+            .unlock
+            .wait_unlock,
         Some(60)
     );
     assert_eq!(
-        set_args(&["--wait-unlock=5", "trackball.sensitivity=1"]).wait_unlock,
+        set_args(&["--wait-unlock=5", "trackball.sensitivity=1"])
+            .unlock
+            .wait_unlock,
         Some(5)
     );
 }
@@ -306,7 +522,7 @@ fn reads_the_device() {
     let mut session = Session::open(&mut keyboard).unwrap();
     assert_eq!(session.device_name().unwrap(), "rokibo");
     assert!(!session.locked().unwrap());
-    assert_eq!(session.subsystems(), ["rokibo__trackball"]);
+    assert_eq!(session.subsystems(), [BEHAVIORS, "rokibo__trackball"]);
     crate::info(&mut session, "test", true).unwrap();
     crate::get(&mut session, &[], false).unwrap();
 }
@@ -437,4 +653,288 @@ fn discards_unsaved_changes_only_when_told_to() {
     assert_eq!(set(&mut keyboard, &["--discard-unsaved", value]), Ok(()));
     assert_eq!(keyboard.config.scroll_layers, 64);
     assert_eq!(keyboard.config.pointer_scale, ratio(2, 1));
+}
+
+fn behavior(keyboard: &mut Keyboard, args: &[&str]) -> Result<(), Kind> {
+    let args = [&["rokibo", "behavior"], args].concat();
+    let Ok(cli) = Cli::try_parse_from(args) else {
+        return Err(Kind::Usage);
+    };
+    let Command::Behavior(command) = cli.command else {
+        unreachable!()
+    };
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    crate::behavior(&mut session, &command, false).map_err(|error| error.kind)
+}
+
+/// What `behavior get` prints.
+fn printed(keyboard: &mut Keyboard, target: &str) -> String {
+    let mut session = Session::open(keyboard).unwrap();
+    let catalog = crate::behavior::Catalog::read(&mut session).unwrap();
+    let target = target.parse().unwrap();
+    crate::behavior::get(&mut session, &catalog, &target)
+        .unwrap()
+        .to_text(&catalog)
+}
+
+fn json(keyboard: &mut Keyboard, target: &str) -> serde_json::Value {
+    let mut session = Session::open(keyboard).unwrap();
+    let catalog = crate::behavior::Catalog::read(&mut session).unwrap();
+    let target = target.parse().unwrap();
+    crate::behavior::get(&mut session, &catalog, &target)
+        .unwrap()
+        .to_json(&catalog)
+}
+
+#[test]
+fn creates_changes_and_deletes_a_tap_dance() {
+    let mut keyboard = Keyboard::new();
+    let target = "tap-dance:3";
+    let bindings = "bindings=key:ESC,key:LSHFT+N2,Momentary Layer:1,Sticky Key:LSHFT";
+    assert_eq!(
+        behavior(&mut keyboard, &["set", target, bindings]),
+        Err(Kind::Failed)
+    );
+    behavior(&mut keyboard, &["add", target, bindings, "name=Esc/2"]).unwrap();
+    assert_eq!(
+        printed(&mut keyboard, target),
+        "name=Esc/2\ntapping_term_ms=200\n\
+         bindings=key:ESC,key:LSHFT+N2,Momentary Layer:1,Sticky Key:LSHFT\n"
+    );
+    assert_eq!(
+        behavior(&mut keyboard, &["add", target, bindings]),
+        Err(Kind::Failed),
+        "add does not overwrite"
+    );
+
+    behavior(&mut keyboard, &["set", target, "tapping_term_ms=250"]).unwrap();
+    let value = json(&mut keyboard, target);
+    assert_eq!(value["settings"]["tapping_term_ms"], 250);
+    assert_eq!(value["settings"]["name"], "Esc/2");
+    assert_eq!(value["settings"]["bindings"][1], "key:LSHFT+N2");
+    assert_eq!(keyboard.applied, 2);
+
+    behavior(&mut keyboard, &["list"]).unwrap();
+    behavior(&mut keyboard, &["reset", target]).unwrap();
+    assert!(keyboard.behaviors.stored.is_empty());
+    for command in ["get", "reset"] {
+        assert_eq!(
+            behavior(&mut keyboard, &[command, target]),
+            Err(Kind::Failed)
+        );
+    }
+}
+
+#[test]
+fn creates_the_largest_behavior_and_a_mod_morph() {
+    let mut keyboard = Keyboard::new();
+    let name = format!("name={}", "a".repeat(32));
+    let largest = format!("bindings={}", ["key:0xff07ffff"; 5].join(","));
+    behavior(&mut keyboard, &["add", "tap-dance:15", &name, &largest]).unwrap();
+    let more = format!("{largest},key:A");
+    assert_eq!(
+        behavior(&mut keyboard, &["set", "tap-dance:15", &more]),
+        Err(Kind::Usage)
+    );
+
+    let morph = ["normal=key:BSPC", "morph=key:DEL", "mods=LSHFT,RSHFT"];
+    behavior(
+        &mut keyboard,
+        &[&["add", "mod-morph:0"], &morph[..]].concat(),
+    )
+    .unwrap();
+    assert_eq!(
+        keyboard.behaviors.state((MOD_MORPH, 0)).rules.unwrap().kind,
+        Some(rb::rules::Kind::ModMorph(rb::ModMorph {
+            normal: Some(key(0x7002a)),
+            morph: Some(key(0x7004c)),
+            mods: 0x22,
+            keep_mods: 0,
+        }))
+    );
+    let value = json(&mut keyboard, "mod-morph:0");
+    assert_eq!(
+        value["settings"]["mods"],
+        serde_json::json!(["LSHFT", "RSHFT"])
+    );
+}
+
+#[test]
+fn changes_and_resets_a_hold_tap() {
+    let mut keyboard = Keyboard::new();
+    let args = ["flavor=balanced", "quick_tap_ms=none", "retro_tap=true"];
+    behavior(&mut keyboard, &[&["set", "Mod-Tap"], &args[..]].concat()).unwrap();
+    let expected = rb::HoldTap {
+        flavor: rb::Flavor::Balanced.into(),
+        quick_tap_ms: -1,
+        retro_tap: true,
+        ..hold_tap()
+    };
+    assert_eq!(
+        keyboard.behaviors.state((MOD_TAP, 0)).rules.unwrap().kind,
+        Some(rb::rules::Kind::HoldTap(expected))
+    );
+    let value = json(&mut keyboard, "Mod-Tap");
+    assert_eq!(value["settings"]["quick_tap_ms"], serde_json::Value::Null);
+    assert_eq!(value["settings"]["retro_tap"], true);
+    assert_eq!(value["settings"]["hold"], "Key Press");
+
+    // The output of get is valid input for set.
+    for target in ["Mod-Tap", "Runtime Hold-Tap 1"] {
+        let before = printed(&mut keyboard, target);
+        let args: Vec<_> = ["set", target].into_iter().chain(before.lines()).collect();
+        behavior(&mut keyboard, &args).unwrap();
+        assert_eq!(printed(&mut keyboard, target), before);
+    }
+
+    assert_eq!(
+        behavior(&mut keyboard, &["set", "Mod-Tap", "hold=Momentary Layer"]),
+        Err(Kind::Usage),
+        "its behaviors are fixed"
+    );
+    behavior(
+        &mut keyboard,
+        &[
+            "set",
+            "Runtime Hold-Tap 1",
+            "hold=Momentary Layer",
+            "name=Thumb",
+        ],
+    )
+    .unwrap();
+    assert!(printed(&mut keyboard, "Thumb").contains("hold=Momentary Layer\n"));
+    assert_eq!(
+        printed(&mut keyboard, "#4"),
+        printed(&mut keyboard, "Thumb")
+    );
+    behavior(&mut keyboard, &["reset", "Thumb"]).unwrap();
+    behavior(&mut keyboard, &["reset", "Mod-Tap"]).unwrap();
+    assert!(keyboard.behaviors.stored.is_empty());
+}
+
+#[test]
+fn refuses_wrong_behavior_arguments_before_unlocking() {
+    let mut keyboard = Keyboard::new();
+    keyboard.locked = true;
+    let long = format!("name={}", "あ".repeat(11));
+    for args in [
+        &["set", "Mod-Tap", "bindings=key:A"][..],
+        &["set", "Mod-Tap", "flavor=fast"],
+        &["set", "Mod-Tap", "tapping_term_ms=32768"],
+        &["set", "Mod-Tap", "quick_tap_ms=-1"],
+        &["set", "Mod-Tap", "retro_tap=1"],
+        &["set", "Mod-Tap", "retro_tap=true", "retro_tap=true"],
+        &["set", "Mod-Tap", &long],
+        &["set", "Mod-Tap", "name=a\nb"],
+        &["set", "Mod-Tap"],
+        &["set", "tap-dance:x", "name=a"],
+        &["add", "Mod-Tap", "name=a"],
+        &["add", "tap-dance:0", "name=a"],
+        &["add", "mod-morph:0", "normal=key:A", "morph=key:B"],
+        &[
+            "add",
+            "mod-morph:0",
+            "normal=key:A",
+            "morph=key:B",
+            "mods=A",
+        ],
+    ] {
+        assert_eq!(behavior(&mut keyboard, args), Err(Kind::Usage), "{args:?}");
+    }
+    for args in [&["list"][..], &["get", "Mod-Tap"], &["reset", "Mod-Tap"]] {
+        assert_eq!(behavior(&mut keyboard, args), Err(Kind::Locked), "{args:?}");
+    }
+    keyboard.unlock_after = Some(2);
+    behavior(&mut keyboard, &["list", "--wait-unlock=5"]).unwrap();
+}
+
+#[test]
+fn refuses_behaviors_the_keyboard_does_not_have() {
+    let mut keyboard = Keyboard::new();
+    for args in [
+        &["get", "Nope"][..],
+        &["get", "#1"],
+        &["get", "tap-dance:16"],
+        &["add", "tap-dance:0", "bindings=key:NOPE"],
+        &["add", "tap-dance:0", "bindings=Nope:1"],
+        &["add", "tap-dance:0", "bindings=Key Press"],
+        &["add", "tap-dance:0", "bindings=key:A:1:2"],
+        &["add", "tap-dance:0", "bindings=Momentary Layer:A"],
+        &["add", "tap-dance:0", "bindings=Mod-Tap:1"],
+        &["add", "tap-dance:0", "bindings="],
+        &["set", "Runtime Hold-Tap 1", "tap=Mod-Tap"],
+    ] {
+        assert_eq!(behavior(&mut keyboard, args), Err(Kind::Usage), "{args:?}");
+    }
+    assert_eq!(keyboard.applied, 0);
+
+    keyboard.behaviors.names.insert(LAYER, "Sticky Key");
+    let ambiguous = ["add", "tap-dance:0", "bindings=Sticky Key:1"];
+    assert_eq!(behavior(&mut keyboard, &ambiguous), Err(Kind::Usage));
+    behavior(&mut keyboard, &["add", "tap-dance:0", "bindings=#2:1"]).unwrap();
+    assert!(printed(&mut keyboard, "tap-dance:0").contains("bindings=#2:1\n"));
+
+    keyboard.behaviors.api_version = 0;
+    assert_eq!(
+        behavior(&mut keyboard, &["set", "Mod-Tap", "retro_tap=true"]),
+        Err(Kind::Failed)
+    );
+}
+
+#[test]
+fn discards_unsaved_behaviors_only_when_told_to() {
+    let mut keyboard = Keyboard::new();
+    let rules = |term| {
+        Some(rb::Rules {
+            kind: Some(rb::rules::Kind::HoldTap(rb::HoldTap {
+                tapping_term_ms: term,
+                ..hold_tap()
+            })),
+        })
+    };
+    keyboard
+        .behaviors
+        .staged
+        .insert((MOD_TAP, 0), (rules(999), "Staged".into()));
+    // Another behavior's unsaved changes do not matter.
+    behavior(&mut keyboard, &["set", "#4", "retro_tap=true"]).unwrap();
+    let args = ["set", "Mod-Tap", "retro_tap=true"];
+    assert_eq!(behavior(&mut keyboard, &args), Err(Kind::Conflict));
+    let refused = ["set", "Mod-Tap", "--discard-unsaved", "hold=Nope"];
+    assert_eq!(behavior(&mut keyboard, &refused), Err(Kind::Usage));
+    assert_eq!(keyboard.behaviors.staged.len(), 1);
+
+    behavior(&mut keyboard, &[&args[..], &["--discard-unsaved"]].concat()).unwrap();
+    let text = printed(&mut keyboard, "Mod-Tap");
+    assert!(text.starts_with("name=\ntapping_term_ms=200\n"), "{text}");
+    assert!(text.contains("retro_tap=true"));
+}
+
+#[test]
+fn checks_the_behavior_when_the_response_is_lost() {
+    for args in [
+        &["set", "Mod-Tap", "retro_tap=true", "name=A"][..],
+        &["reset", "Mod-Tap"],
+    ] {
+        let mut keyboard = Keyboard::new();
+        behavior(&mut keyboard, &["set", "Mod-Tap", "name=B"]).unwrap();
+        keyboard.lost = Lost::Response;
+        assert_eq!(behavior(&mut keyboard, args), Ok(()), "{args:?}");
+        assert_eq!(keyboard.applied, 2, "the request is not repeated");
+
+        keyboard.lost = Lost::Request;
+        let change = ["set", "Mod-Tap", "name=C"];
+        assert_eq!(behavior(&mut keyboard, &change), Err(Kind::Failed));
+    }
+}
+
+#[test]
+fn subsystems_number_their_errors_the_same_way() {
+    for code in 0..=8 {
+        assert_eq!(
+            pb::ErrorCode::try_from(code).unwrap().as_str_name(),
+            rb::ErrorCode::try_from(code).unwrap().as_str_name()
+        );
+    }
 }

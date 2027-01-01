@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::proto::trackball::ErrorCode as Code;
+
 /// The discriminant is the exit code, except for `Timeout`. clap uses 2 for invalid arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -59,5 +61,32 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
+    }
+}
+
+/// The subsystems number their errors the same way.
+pub fn device_error(code: i32, message: &str) -> Error {
+    match Code::try_from(code).unwrap_or_default() {
+        Code::Locked => Error::locked(),
+        Code::InvalidArgument => {
+            Error::usage("機器が値を受け付けませんでした。設定は変わっていません。")
+        }
+        Code::Conflict => Error::new(
+            Kind::Conflict,
+            "読み取り後に設定が変わったため、中止しました。もう一度実行してください。",
+        ),
+        Code::UnsavedChanges => Error::new(
+            Kind::Conflict,
+            "保存していない変更が機器に残っています。変更したアプリで保存するか、--discard-unsaved を付けて破棄してください。",
+        ),
+        Code::Unsupported => {
+            Error::failed("このファームウェアは、指定した設定の変更に対応していません。")
+        }
+        Code::StorageFailed => Error::failed("機器が保存に失敗しました。設定は元の値のままです。"),
+        Code::StateUnknown => Error::new(
+            Kind::Unknown,
+            "保存に失敗し、一部の設定だけが変わった可能性があります。現在の値を確認し、必要ならキーボードを再起動してください。",
+        ),
+        _ => Error::failed(format!("機器が操作を拒否しました: {}", message)),
     }
 }

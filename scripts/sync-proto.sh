@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copies the .proto files from a zmk-config-rokibo_rev2 west workspace whose
-# modules are at the revisions pinned by its manifest.
+# modules are at the revisions pinned by its manifest. Needs a C compiler.
 # usage: scripts/sync-proto.sh [zmk-config-rokibo_rev2]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,12 +13,21 @@ copy() {
     git -C "$workspace/$1" show "$2:$3" > "$root/proto/$4"
 }
 
+# pinned <repository>
+pinned() {
+    rev=$(sed -n "/name: $1\$/,/revision:/s/.*revision: *\([0-9a-f]*\).*/\1/p" "$config/config/west.yml")
+    git -C "$workspace/$1" cat-file -e "$rev^{commit}" 2>/dev/null ||
+        { echo "Update the west workspace first: $1 $rev is missing" >&2; exit 1; }
+    echo "$rev"
+}
+
 processor=zmk-module-runtime-input-processor
-processor_rev=$(sed -n "/name: $processor\$/,/revision:/s/.*revision: *\([0-9a-f]*\).*/\1/p" "$config/config/west.yml")
+processor_rev=$(pinned "$processor")
+behaviors=zmk-module-runtime-behaviors
+behaviors_rev=$(pinned "$behaviors")
+zmk_rev=$(git -C "$workspace/zmk" rev-parse HEAD)
 messages=modules/msgs/zmk-studio-messages
 messages_rev=$(git -C "$workspace/$messages" rev-parse HEAD)
-git -C "$workspace/$processor" cat-file -e "$processor_rev^{commit}" 2>/dev/null ||
-    { echo "Update the west workspace first: $processor $processor_rev is missing" >&2; exit 1; }
 
 for name in studio meta core behaviors keymap custom; do
     copy "$messages" "$messages_rev" "proto/zmk/$name.proto" "zmk/$name.proto"
@@ -26,10 +35,26 @@ done
 copy "$messages" "$messages_rev" LICENSE zmk/LICENSE
 copy "$processor" "$processor_rev" proto/rokibo/trackball/trackball.proto rokibo/trackball.proto
 copy "$processor" "$processor_rev" LICENSE rokibo/LICENSE
+copy "$behaviors" "$behaviors_rev" proto/ihiroky/runtime_behaviors/runtime_behaviors.proto ihiroky/runtime_behaviors.proto
+copy "$behaviors" "$behaviors_rev" LICENSE ihiroky/LICENSE
+
+# The names of the keys that ZMK does not call deprecated, as "<name> <usage>" in the order of its keys.h.
+include=$workspace/zmk/app/include
+names=$(grep -v DEPRECATED "$include/dt-bindings/zmk/keys.h" | sed -n 's/^#define \([A-Z][A-Z0-9_]*\) .*/\1/p')
+{
+    echo '#include <dt-bindings/zmk/keys.h>'
+    for name in $names; do echo "\"$name\" $name"; done
+} | cc -E -P -I"$include" - | sed -n 's/^"\([A-Z0-9_]*\)" *\(.*\)$/\1 \2/p' |
+    while read -r name expression; do
+        usage=$(($expression))
+        [ "$usage" -gt 0 ] && printf '%s 0x%x\n' "$name" "$usage"
+    done > "$root/proto/zmk/keys.txt"
 
 cat > "$root/proto/README.md" <<EOF
 Copied by \`scripts/sync-proto.sh\`. Do not edit.
 
 - \`zmk\`: https://github.com/cormoran/zmk-studio-messages $messages_rev
+- \`zmk/keys.txt\`: \`keys.h\` of ZMK $zmk_rev
 - \`rokibo\`: https://github.com/ihiroky/$processor $processor_rev
+- \`ihiroky\`: https://github.com/ihiroky/$behaviors $behaviors_rev
 EOF

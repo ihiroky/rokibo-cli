@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use prost::Message;
 
 use crate::error::{Error, Kind, Result};
-use crate::proto::zmk::{core, custom, meta, studio};
+use crate::proto::zmk::{behaviors, core, custom, meta, studio};
 use studio::request::Subsystem as Request;
 use studio::request_response::Subsystem as Response;
 
@@ -119,6 +119,25 @@ impl<P: Port> Session<P> {
         }
     }
 
+    pub fn behavior_ids(&mut self) -> Result<Vec<u32>> {
+        match self.behaviors(behaviors::request::RequestType::ListAllBehaviors(true))? {
+            behaviors::response::ResponseType::ListAllBehaviors(list) => Ok(list.behaviors),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Needs an unlocked keyboard.
+    pub fn behavior_details(
+        &mut self,
+        behavior_id: u32,
+    ) -> Result<behaviors::GetBehaviorDetailsResponse> {
+        let request = behaviors::GetBehaviorDetailsRequest { behavior_id };
+        match self.behaviors(behaviors::request::RequestType::GetBehaviorDetails(request))? {
+            behaviors::response::ResponseType::GetBehaviorDetails(details) => Ok(details),
+            _ => Err(unexpected()),
+        }
+    }
+
     /// Calls a custom subsystem with its own request and response messages.
     pub fn call<Q: Message, R: Message + Default>(
         &mut self,
@@ -150,6 +169,18 @@ impl<P: Port> Session<P> {
             request_type: Some(request_type),
         }))? {
             Response::Core(response) => response.response_type.ok_or_else(unexpected),
+            _ => Err(unexpected()),
+        }
+    }
+
+    fn behaviors(
+        &mut self,
+        request_type: behaviors::request::RequestType,
+    ) -> Result<behaviors::response::ResponseType> {
+        match self.request(Request::Behaviors(behaviors::Request {
+            request_type: Some(request_type),
+        }))? {
+            Response::Behaviors(response) => response.response_type.ok_or_else(unexpected),
             _ => Err(unexpected()),
         }
     }

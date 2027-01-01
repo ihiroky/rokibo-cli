@@ -1,0 +1,180 @@
+syntax = "proto3";
+
+package ihiroky.runtime_behaviors;
+
+// Behaviors are identified by their ZMK behavior local ID, the same ID ZMK
+// Studio uses in keymap bindings. Tap dances and mod-morphs share one behavior
+// each; definition_id, the parameter in keymap bindings, selects the definition.
+// It is 0 for hold-taps.
+
+enum Flavor {
+    HOLD_PREFERRED = 0;
+    BALANCED = 1;
+    TAP_PREFERRED = 2;
+    TAP_UNLESS_INTERRUPTED = 3;
+}
+
+message Binding {
+    uint32 behavior_id = 1;
+    uint32 param1 = 2;
+    uint32 param2 = 3;
+}
+
+message HoldTap {
+    Flavor flavor = 1;
+    uint32 tapping_term_ms = 2;
+    sint32 quick_tap_ms = 3;           // -1 disables
+    sint32 require_prior_idle_ms = 4;  // -1 disables
+    bool hold_while_undecided = 5;
+    bool hold_while_undecided_linger = 6;
+    bool retro_tap = 7;
+    bool hold_trigger_on_release = 8;
+    uint32 hold_behavior_id = 9;
+    uint32 tap_behavior_id = 10;
+}
+
+message ModMorph {
+    Binding normal = 1;
+    Binding morph = 2;
+    uint32 mods = 3;
+    uint32 keep_mods = 4;
+}
+
+message TapDance {
+    uint32 tapping_term_ms = 1;
+    repeated Binding bindings = 2;
+}
+
+message Rules {
+    oneof kind {
+        HoldTap hold_tap = 1;
+        ModMorph mod_morph = 2;
+        TapDance tap_dance = 3;
+    }
+}
+
+message Behavior {
+    uint32 behavior_id = 1;
+    bool customized = 2;      // Rules or a name are stored. False for an ID without a definition.
+    bool unsaved = 3;         // Rules or the name changed in RAM but not saved yet.
+    bool fixed_bindings = 4;  // Hold-tap whose hold and tap behaviors cannot change.
+    reserved 5;
+    Rules rules = 6;          // Unset for an ID without a definition.
+    string name = 7;          // Name shown by Studio; empty uses the default name.
+    uint32 definition_id = 8;
+    // Opaque. Equal values mean equal rules and names. Since api_version 1.
+    uint32 revision = 9;
+}
+
+message ListBehaviorsRequest {}
+
+enum DefinitionKind {
+    MOD_MORPH = 0;
+    TAP_DANCE = 1;
+}
+
+// The definitions of the tap-dance or mod-morph behavior.
+message DefinitionSet {
+    uint32 behavior_id = 1;
+    DefinitionKind kind = 2;
+    uint32 max_definitions = 3;  // Definition IDs run from 0 to max_definitions - 1.
+    uint32 max_bindings = 4;     // Tap dance only.
+    repeated uint32 definition_ids = 5;  // IDs that have a definition.
+}
+
+message ListBehaviorsResponse {
+    repeated uint32 behavior_ids = 1;  // Hold-taps.
+    repeated DefinitionSet definition_sets = 2;
+    // 0: firmware without Apply, error codes and revisions.
+    uint32 api_version = 3;
+}
+
+message GetBehaviorRequest {
+    uint32 behavior_id = 1;
+    uint32 definition_id = 2;
+}
+
+// Changes the rules in RAM, creating the definition if the ID has none.
+// SaveRequest stores every change.
+message SetBehaviorRequest {
+    uint32 behavior_id = 1;
+    Rules rules = 2;
+    uint32 definition_id = 3;
+}
+
+// Returns a hold-tap to devicetree, or deletes a tap-dance or mod-morph
+// definition, in RAM. Also clears the name.
+message ResetBehaviorRequest {
+    uint32 behavior_id = 1;
+    uint32 definition_id = 2;
+}
+
+// Changes the name in RAM. An empty name returns to the default name.
+message SetNameRequest {
+    uint32 behavior_id = 1;
+    string name = 2;
+    uint32 definition_id = 3;
+}
+
+message SaveRequest {}
+
+message DiscardRequest {}
+
+// Since api_version 1. Validates and stores the rules and the name of one
+// behavior or definition, or changes nothing. Answers with the resulting
+// Behavior. Changes to it that another request staged must be saved or
+// discarded first; staged changes to others do not matter and stay staged.
+message ApplyRequest {
+    uint32 behavior_id = 1;
+    uint32 definition_id = 2;
+    // Behavior.revision the change is based on. If unset, skips the conflict check.
+    optional uint32 expected_revision = 3;
+    // Unset rules or an unset name stay as they are.
+    Rules rules = 4;
+    optional string name = 5;
+    // Like ResetBehaviorRequest. Not together with rules or a name.
+    bool reset = 6;
+}
+
+message Request {
+    oneof request_type {
+        ListBehaviorsRequest list_behaviors = 1;
+        GetBehaviorRequest get_behavior = 2;
+        SetBehaviorRequest set_behavior = 3;
+        ResetBehaviorRequest reset_behavior = 4;
+        SaveRequest save = 5;
+        DiscardRequest discard = 6;
+        SetNameRequest set_name = 7;
+        ApplyRequest apply = 8;
+    }
+}
+
+// The numbers match ErrorCode in the rokibo__trackball subsystem.
+enum ErrorCode {
+    ERROR_CODE_UNSPECIFIED = 0;
+    ERROR_CODE_LOCKED = 1;
+    ERROR_CODE_INVALID_ARGUMENT = 2;
+    ERROR_CODE_CONFLICT = 3;
+    ERROR_CODE_UNSAVED_CHANGES = 4;
+    ERROR_CODE_UNSUPPORTED = 5;
+    ERROR_CODE_STORAGE_FAILED = 6;
+    ERROR_CODE_STATE_UNKNOWN = 7;
+    ERROR_CODE_PERIPHERAL_UNAVAILABLE = 8;
+}
+
+message ErrorResponse {
+    // For logs. Clients decide by code.
+    string message = 1;
+    ErrorCode code = 2;
+}
+
+message StatusResponse {}
+
+message Response {
+    oneof response_type {
+        ErrorResponse error = 1;
+        ListBehaviorsResponse list_behaviors = 2;
+        Behavior behavior = 3;
+        StatusResponse status = 4;
+    }
+}
