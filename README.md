@@ -43,3 +43,7 @@ scripts/sync-proto.sh ../zmk-config-rokibo_rev2
 ```
 
 設計は [docs/rpc-design.md](docs/rpc-design.md) にあります。
+
+## ライセンス
+
+[MIT](LICENSE) です。`proto/` の各ファイルには、同じディレクトリの `LICENSE` を適用します。
