@@ -1,0 +1,11 @@
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=proto");
+    // protox compiles the schemas in Rust, so building does not need protoc.
+    for (file, include) in [
+        ("studio.proto", "proto/zmk"),
+        ("trackball.proto", "proto/rokibo"),
+    ] {
+        prost_build::compile_fds(protox::compile([file], [include])?)?;
+    }
+    Ok(())
+}
