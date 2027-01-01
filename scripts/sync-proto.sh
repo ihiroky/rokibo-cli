@@ -25,6 +25,8 @@ processor=zmk-module-runtime-input-processor
 processor_rev=$(pinned "$processor")
 behaviors=zmk-module-runtime-behaviors
 behaviors_rev=$(pinned "$behaviors")
+sensor=zmk-driver-pmw3610-with-custom-studio-rpc
+sensor_rev=$(pinned "$sensor")
 zmk_rev=$(git -C "$workspace/zmk" rev-parse HEAD)
 messages=modules/msgs/zmk-studio-messages
 messages_rev=$(git -C "$workspace/$messages" rev-parse HEAD)
@@ -37,6 +39,8 @@ copy "$processor" "$processor_rev" proto/rokibo/trackball/trackball.proto rokibo
 copy "$processor" "$processor_rev" LICENSE rokibo/LICENSE
 copy "$behaviors" "$behaviors_rev" proto/ihiroky/runtime_behaviors/runtime_behaviors.proto ihiroky/runtime_behaviors.proto
 copy "$behaviors" "$behaviors_rev" LICENSE ihiroky/LICENSE
+copy "$sensor" "$sensor_rev" proto/cormoran/pmw3610/pmw3610.proto cormoran/pmw3610.proto
+copy "$sensor" "$sensor_rev" LICENSE cormoran/LICENSE
 
 # The names of the keys that ZMK does not call deprecated, as "<name> <usage>" in the order of its keys.h.
 include=$workspace/zmk/app/include
@@ -57,4 +61,5 @@ Copied by \`scripts/sync-proto.sh\`. Do not edit.
 - \`zmk/keys.txt\`: \`keys.h\` of ZMK $zmk_rev
 - \`rokibo\`: https://github.com/ihiroky/$processor $processor_rev
 - \`ihiroky\`: https://github.com/ihiroky/$behaviors $behaviors_rev
+- \`cormoran\`: https://github.com/ihiroky/$sensor $sensor_rev
 EOF

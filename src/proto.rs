@@ -1,5 +1,5 @@
 //! Generated from `proto/`.
-#![allow(clippy::all)]
+#![allow(clippy::all, dead_code)]
 
 pub mod zmk {
     pub mod studio {
@@ -28,4 +28,8 @@ pub mod trackball {
 
 pub mod runtime_behaviors {
     include!(concat!(env!("OUT_DIR"), "/ihiroky.runtime_behaviors.rs"));
+}
+
+pub mod pmw3610 {
+    include!(concat!(env!("OUT_DIR"), "/cormoran.pmw3610.rs"));
 }

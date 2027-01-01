@@ -1,6 +1,6 @@
 //! ZMK Studio RPC over a byte stream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,8 @@ pub struct Session<P: Port> {
     next_id: u32,
     /// Subsystem numbers depend on the firmware build, so look them up by name.
     subsystems: HashMap<String, u32>,
+    /// Notifications since the last request.
+    notifications: VecDeque<custom::CustomNotification>,
     pub timeout: Duration,
 }
 
@@ -76,6 +78,7 @@ impl<P: Port> Session<P> {
             deframer: Deframer::default(),
             next_id: 0,
             subsystems: HashMap::new(),
+            notifications: VecDeque::new(),
             timeout: Duration::from_secs(6),
         };
         use custom::{request::RequestType, response::ResponseType};
@@ -161,6 +164,27 @@ impl<P: Port> Session<P> {
         }
     }
 
+    /// Waits for a notification that `select` accepts, since the last request.
+    pub fn notification<N: Message + Default, T>(
+        &mut self,
+        subsystem: &str,
+        mut select: impl FnMut(N) -> Option<T>,
+    ) -> Result<T> {
+        let index = self.subsystems.get(subsystem).copied();
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            while let Some(notification) = self.notifications.pop_front() {
+                if Some(notification.subsystem_index) == index
+                    && let Ok(message) = N::decode(notification.payload.as_slice())
+                    && let Some(selected) = select(message)
+                {
+                    return Ok(selected);
+                }
+            }
+            self.receive(deadline)?;
+        }
+    }
+
     fn core(
         &mut self,
         request_type: core::request::RequestType,
@@ -203,55 +227,75 @@ impl<P: Port> Session<P> {
             request_id: self.next_id,
             subsystem: Some(subsystem),
         };
+        self.notifications.clear();
         self.port
             .write_all(&frame(&request.encode_to_vec()))
             .and_then(|()| self.port.flush())
             .map_err(disconnected)?;
 
         let deadline = Instant::now() + self.timeout;
-        let mut buffer = [0; 1024];
         loop {
-            // Check on every pass, as notifications may keep arriving.
-            if Instant::now() >= deadline {
-                return Err(Error::new(
-                    Kind::Timeout,
-                    "機器からの応答がタイムアウトしました。",
-                ));
-            }
-            let size = match self.port.read(&mut buffer) {
-                Ok(0) => return Err(Error::failed("機器との接続が切れました。")),
-                Ok(size) => size,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
+            for response in self.receive(deadline)? {
+                // Skip late answers to earlier requests.
+                if response.request_id == self.next_id {
+                    return match response.subsystem {
+                        Some(Response::Meta(meta)) => Err(simple_error(meta)),
+                        Some(response) => Ok(response),
+                        None => Err(unexpected()),
+                    };
                 }
-                Err(error) => return Err(disconnected(error)),
+            }
+        }
+    }
+
+    /// Reads once. Keeps the notifications and returns the responses.
+    fn receive(&mut self, deadline: Instant) -> Result<Vec<studio::RequestResponse>> {
+        // Check on every pass, as notifications may keep arriving.
+        if Instant::now() >= deadline {
+            return Err(Error::new(
+                Kind::Timeout,
+                "機器からの応答がタイムアウトしました。",
+            ));
+        }
+        let mut buffer = [0; 1024];
+        let size = match self.port.read(&mut buffer) {
+            Ok(0) => return Err(Error::failed("機器との接続が切れました。")),
+            Ok(size) => size,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) =>
+            {
+                0
+            }
+            Err(error) => return Err(disconnected(error)),
+        };
+        let mut responses = Vec::new();
+        for &byte in &buffer[..size] {
+            let Some(payload) = self.deframer.push(byte) else {
+                continue;
             };
-            let mut answer = None;
-            for &byte in &buffer[..size] {
-                if let Some(payload) = self.deframer.push(byte) {
-                    let response = studio::Response::decode(payload.as_slice());
-                    // A frame cut off by an earlier session may not decode. Skip it.
-                    let Ok(response) = response else { continue };
-                    // Skip notifications and late answers to earlier requests.
-                    if let Some(studio::response::Type::RequestResponse(response)) = response.r#type
-                        && response.request_id == self.next_id
+            // A frame cut off by an earlier session may not decode. Skip it.
+            let Ok(response) = studio::Response::decode(payload.as_slice()) else {
+                continue;
+            };
+            match response.r#type {
+                Some(studio::response::Type::RequestResponse(response)) => responses.push(response),
+                Some(studio::response::Type::Notification(notification)) => {
+                    if let Some(studio::notification::Subsystem::Custom(notification)) =
+                        notification.subsystem
+                        && let Some(custom::notification::NotificationType::CustomNotification(
+                            notification,
+                        )) = notification.notification_type
                     {
-                        answer = Some(response.subsystem);
+                        self.notifications.push_back(notification);
                     }
                 }
-            }
-            match answer {
-                Some(Some(Response::Meta(meta))) => return Err(simple_error(meta)),
-                Some(Some(response)) => return Ok(response),
-                Some(None) => return Err(unexpected()),
                 None => {}
             }
         }
+        Ok(responses)
     }
 }
 

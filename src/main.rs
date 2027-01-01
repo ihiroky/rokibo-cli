@@ -2,6 +2,7 @@ mod behavior;
 mod error;
 mod keys;
 mod proto;
+mod sensor;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ const PRODUCT: &str = "rokibo";
 例:
   rokibo get
   rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=6
+  rokibo sensor set cpi=1200
   rokibo behavior list
   rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS"
 )]
@@ -56,6 +58,9 @@ enum Command {
     },
     /// 設定を変更して保存します。1つでも失敗したら、どれも変更しません
     Set(SetArgs),
+    /// ボールのセンサー（CPI、省電力）を参照・変更します。ロックの解除が必要です
+    #[command(subcommand)]
+    Sensor(SensorCommand),
     /// キー動作（Hold-Tap、Tap Dance、Mod-Morph）を参照・変更します。ロックの解除が必要です
     #[command(subcommand)]
     Behavior(BehaviorCommand),
@@ -67,6 +72,43 @@ struct Unlock {
     #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "60", require_equals = true)]
     wait_unlock: Option<u64>,
 }
+
+#[derive(Subcommand)]
+enum SensorCommand {
+    /// 設定を KEY=VALUE の形で表示します
+    Get {
+        /// 表示する設定。省略するとすべて表示します
+        #[arg(value_name = "KEY")]
+        keys: Vec<sensor::Key>,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// 設定を変更して保存します。失敗したら、何も変更しません
+    #[command(after_help = SENSOR_HELP)]
+    Set {
+        #[arg(value_name = "KEY=VALUE", required = true)]
+        assignments: Vec<sensor::Assignment>,
+        #[command(flatten)]
+        unlock: Unlock,
+        /// 保存していない変更が残っていたら、破棄してから変更します。
+        /// ほかのアプリで変えた、センサーの全設定が対象です
+        #[arg(long)]
+        discard_unsaved: bool,
+    },
+}
+
+const SENSOR_HELP: &str = "\
+設定:
+  cpi                     解像度。200〜3200、200刻み
+  report_interval_min_ms  動きを送る最短の間隔。0〜1000
+  force_awake             省電力に移らない。true または false
+ボールが止まると、確認の間隔を REST1、REST2、REST3 の順に延ばします。
+  run_downshift_ms        REST1 に移るまでの時間。32〜8160
+  rest1_downshift_ms      REST2 に移るまでの時間。rest1_sample_ms の16〜4080倍
+  rest2_downshift_ms      REST3 に移るまでの時間。rest2_sample_ms の128〜32640倍
+  rest1_sample_ms、rest2_sample_ms、rest3_sample_ms
+                          それぞれの確認の間隔。10〜2550、10刻み
+時間の単位はミリ秒です。移るまでの時間は、初期の確認の間隔から計算した範囲にも収める必要があります。";
 
 const TARGET_HELP: &str = "\
 対象:
@@ -192,6 +234,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Info => info(&mut session, &path, cli.json),
         Command::Get { keys } => get(&mut session, keys, cli.json),
         Command::Set(args) => set(&mut session, args, cli.json),
+        Command::Sensor(command) => sensor(&mut session, command, cli.json),
         Command::Behavior(command) => behavior(&mut session, command, cli.json),
     }
 }
@@ -317,6 +360,40 @@ fn set<P: Port>(session: &mut Session<P>, args: &SetArgs, json: bool) -> Result<
     let info = trackball::set(session, &info, &args.assignments)?;
     let keys: Vec<_> = args.assignments.iter().map(Assignment::key).collect();
     print_settings(&info, &keys, json);
+    Ok(())
+}
+
+fn sensor<P: Port>(session: &mut Session<P>, command: &SensorCommand, json: bool) -> Result<()> {
+    let (state, keys) = match command {
+        SensorCommand::Get { keys, unlock } => {
+            require_unlock(session, unlock)?;
+            let state = sensor::Sensor::find(session)?.get(session)?;
+            let all = keys.is_empty().then(|| sensor::Key::ALL.to_vec());
+            (state, all.unwrap_or_else(|| keys.clone()))
+        }
+        SensorCommand::Set {
+            assignments,
+            unlock,
+            discard_unsaved,
+        } => {
+            sensor::check(assignments)?;
+            require_unlock(session, unlock)?;
+            let sensor = sensor::Sensor::find(session)?;
+            let state = sensor.set(session, assignments, *discard_unsaved)?;
+            (
+                state,
+                assignments.iter().map(sensor::Assignment::key).collect(),
+            )
+        }
+    };
+    if json {
+        print_json(&sensor::to_json(&state, &keys));
+    } else {
+        print!("{}", sensor::to_text(&state, &keys));
+    }
+    if state.unsaved {
+        eprintln!("注意: 保存していない変更を含みます。");
+    }
     Ok(())
 }
 

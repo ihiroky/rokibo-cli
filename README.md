@@ -1,7 +1,7 @@
 # rokibo
 
 Rokibo の設定を、USB 接続したコマンドラインから参照・変更します。
-現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤーと、キー動作（Hold-Tap、Tap Dance、Mod-Morph）です。
+現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）です。
 
 ## インストール
 
@@ -23,14 +23,29 @@ rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=5,6
 rokibo set --wait-unlock trackball.scroll_scale=3/2
 ```
 
-- トラックボールの参照は Studio がロックされていても使えます。変更と、キー動作の参照・変更にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
+- トラックボールの参照は Studio がロックされていても使えます。変更と、センサーとキー動作の参照・変更にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
 - 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。
 - ほかのアプリの保存していない変更が機器に残っていると、`set` は何も変更せずに終わります。`--discard-unsaved` を付けると、残っている変更を破棄してから保存します。
 - `get` の出力は、そのまま `set` の引数に使えます。
 - `--json` では、倍率を数値、レイヤーを番号の配列で出力します。`1/3` のように小数で表し切れない倍率は近似値になります。
-- 設定は接続した機器に保存します。右側 central とドングルの値は別々です。
+- 設定は接続した機器に保存します。右側 central とドングルの値は別々です。センサーの設定だけは、どちらにつないでも右側に保存します。
 
 トラックボールの変更には、`rokibo__trackball` の `Apply` に対応したファームウェア（[zmk-config-rokibo_rev2#45](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/45) 以降）が必要です。それより古いファームウェアでは、スクロールレイヤーの参照だけに対応します。
+
+### センサー
+
+```sh
+rokibo sensor get
+rokibo sensor set cpi=1200
+rokibo sensor set rest1_sample_ms=50 rest1_downshift_ms=6000
+```
+
+- ドングルから変更するときは、右側の電源を入れておきます。
+- 1回の `set` に書いた設定をまとめて保存します。1つでも失敗したら、どれも変更しません。
+- REST2 と REST3 に移るまでの時間は、確認の間隔によって指定できる範囲が変わります。範囲外の組み合わせは保存しません。
+- `--discard-unsaved` は、センサーの保存していない変更をすべて破棄します。
+
+設定の一覧は `rokibo sensor set --help` にあります。ドングルと右側の両方に、[zmk-config-rokibo_rev2#48](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/48) 以降のファームウェアが必要です。
 
 ### キー動作
 
