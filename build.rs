@@ -9,6 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("virtual_touchpad.proto", "proto/ihiroky"),
         ("pmw3610.proto", "proto/cormoran"),
         ("runtime_combo.proto", "proto/cormoran"),
+        ("runtime_macro.proto", "proto/cormoran"),
     ] {
         prost_build::compile_fds(protox::compile([file], [include])?)?;
     }

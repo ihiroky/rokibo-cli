@@ -3,9 +3,11 @@ mod combo;
 mod error;
 mod keys;
 mod local;
+mod macros;
 mod proto;
 mod sensor;
 mod session;
+mod stdin;
 #[cfg(test)]
 mod tests;
 mod trackball;
@@ -38,7 +40,8 @@ const PRODUCT: &str = "rokibo";
   rokibo touchpad set scroll_scale_percent=300
   rokibo behavior list
   rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS
-  rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC"
+  rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC
+  rokibo macro add 0 name=挨拶 text:Hello tap:key:ENTER"
 )]
 struct Cli {
     /// シリアルポート。省略すると接続中の Rokibo を探します
@@ -78,6 +81,22 @@ enum Command {
     /// コンボ（複数のキーの同時押し）を参照・変更します。ロックの解除が必要です
     #[command(subcommand)]
     Combo(ComboCommand),
+    /// マクロ（登録した順のキー入力）を参照・変更します。一覧はロック中でも使えます
+    #[command(subcommand)]
+    Macro(MacroCommand),
+}
+
+impl Command {
+    /// The settings in which `-` stands for the standard input, and the names of those that take
+    /// one value.
+    fn expandable(&mut self) -> Option<(&mut Vec<String>, &'static [&'static str])> {
+        match self {
+            Command::Macro(MacroCommand::Add(args) | MacroCommand::Set(args)) => {
+                Some((&mut args.settings, &["name"]))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -314,6 +333,102 @@ struct ComboArgs {
     discard: DiscardCombos,
 }
 
+const MACRO_HELP: &str = "\
+SLOT はマクロの番号で、0から始まります。キーマップとコンボの Runtime Macro は、この番号でマクロを選びます。
+
+設定:
+  name=<名前>       表示名。UTF-8 で24バイトまで
+  step=<手順>       手順。step= は省略できます。書いた順に実行します
+  -                 その位置に、標準入力の各行を書いたものとして読みます。引用符は要りません。
+                    name が引数にもあれば引数を使い、手順は書いた順につなげます
+手順:
+  tap:<動作>        押して離す。key:ENTER、key:LCTRL+C、\"Momentary Layer:1\" など
+  press:<動作>      押したままにする
+  release:<動作>    離す
+  delay:<ミリ秒>    待つ
+  text:<文字>       文字を入力する。英数字と記号、空白
+  keys:<キー>,...   キーを順に打つ。A、LSHFT+N1、ENTER など
+add では name と手順が必要です。set で手順を1つでも書くと、手順全体を置き換えます。
+手順は64個までで、text と keys は1文字を1個と数えます。
+text が送るのは US 配列のキーです。パソコンが JIS 配列だと、入力される記号が変わります。
+
+例:
+  rokibo macro add 0 name=挨拶 \"text:Hello, world\" delay:100 tap:key:ENTER
+  rokibo macro set 0 - < macro.txt
+  rokibo macro get 0 | rokibo macro add 1 name=写し -
+  rokibo macro get 0 | rokibo macro set 0 - tap:key:ENTER";
+
+const MACRO_DEFAULTS_HELP: &str = "\
+設定:
+  tap_ms  tap、text、keys でキーを押しておく時間（ミリ秒）。0〜10000";
+
+#[derive(Subcommand)]
+enum MacroCommand {
+    /// 登録済みのマクロの名前と大きさを一覧にします。ロック中でも使えます
+    List,
+    /// 1件の内容を表示します。1行が add と set の引数1つです
+    Get {
+        #[arg(value_name = "SLOT")]
+        slot: u32,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// 空いている番号にマクロを作ります
+    #[command(after_help = MACRO_HELP)]
+    Add(MacroArgs),
+    /// 1件の内容を変更して保存します。失敗したら、何も変更しません
+    #[command(after_help = MACRO_HELP)]
+    Set(MacroArgs),
+    /// マクロを削除します
+    Delete {
+        #[arg(value_name = "SLOT")]
+        slot: u32,
+        #[command(flatten)]
+        unlock: Unlock,
+        #[command(flatten)]
+        discard: DiscardMacros,
+    },
+    /// 共通設定を参照・変更します。参照はロック中でも使えます
+    #[command(subcommand)]
+    Defaults(MacroDefaultsCommand),
+}
+
+#[derive(Subcommand)]
+enum MacroDefaultsCommand {
+    /// 設定を KEY=VALUE の形で表示します
+    Get,
+    /// 設定を変更して保存します。失敗したら、何も変更しません
+    #[command(after_help = MACRO_DEFAULTS_HELP)]
+    Set {
+        #[arg(value_name = "KEY=VALUE", required = true)]
+        assignments: Vec<behavior::Assignment>,
+        #[command(flatten)]
+        unlock: Unlock,
+        #[command(flatten)]
+        discard: DiscardMacros,
+    },
+}
+
+#[derive(Args)]
+struct DiscardMacros {
+    /// 対象に保存していない変更が残っていたら、破棄してから変更します。
+    /// ほかのアプリで変えた、すべてのマクロと共通設定の未保存の変更が対象です
+    #[arg(long)]
+    discard_unsaved: bool,
+}
+
+#[derive(Args)]
+struct MacroArgs {
+    #[arg(value_name = "SLOT")]
+    slot: u32,
+    #[arg(value_name = "SETTING", required = true)]
+    settings: Vec<String>,
+    #[command(flatten)]
+    unlock: Unlock,
+    #[command(flatten)]
+    discard: DiscardMacros,
+}
+
 #[derive(Subcommand)]
 enum BehaviorCommand {
     /// Hold-Tap と、定義済みの Tap Dance、Mod-Morph を一覧にします
@@ -387,7 +502,7 @@ struct SetArgs {
 }
 
 fn main() -> ExitCode {
-    match run(&Cli::parse()) {
+    match run(&mut Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("エラー: {error}");
@@ -396,7 +511,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli) -> Result<()> {
+fn run(cli: &mut Cli) -> Result<()> {
+    // Read all of it before opening the port, which the command on the other side of a pipe may
+    // be using.
+    if let Some((settings, single)) = cli.command.expandable() {
+        stdin::expand(settings, single, std::io::stdin())?;
+    }
     let path = match &cli.port {
         Some(path) => path.clone(),
         None => find_port()?,
@@ -413,6 +533,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Touchpad(TouchpadCommand::Set(args)) => local_set(&mut session, args, cli.json),
         Command::Behavior(command) => behavior(&mut session, command, cli.json),
         Command::Combo(command) => combo(&mut session, command, cli.json),
+        Command::Macro(command) => macros(&mut session, command, cli.json),
     }
 }
 
@@ -473,6 +594,11 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
     } else {
         None
     };
+    let macros_api = if session.has(macros::SUBSYSTEM) {
+        Some(macros::defaults(session)?.api_version)
+    } else {
+        None
+    };
     let display_api = local_api::<proto::display::Settings, P>(session)?;
     let touchpad_api = local_api::<proto::virtual_touchpad::Settings, P>(session)?;
     if json {
@@ -483,6 +609,7 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
             "trackball_api_version": api,
             "behaviors_api_version": behaviors_api,
             "combos_api_version": combos_api,
+            "macros_api_version": macros_api,
             "display_api_version": display_api,
             "touchpad_api_version": touchpad_api,
             "subsystems": session.subsystems(),
@@ -511,6 +638,7 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
         api => support(api),
     };
     println!("コンボ: {}", local_support(combos_api));
+    println!("マクロ: {}", local_support(macros_api));
     println!("ディスプレイ: {}", local_support(display_api));
     println!("タッチパッド: {}", local_support(touchpad_api));
     println!("サブシステム: {}", session.subsystems().join(", "));
@@ -753,6 +881,91 @@ fn combo<P: Port>(session: &mut Session<P>, command: &ComboCommand, json: bool) 
     }
     print_combo(&state, &catalog, json);
     Ok(())
+}
+
+fn macros<P: Port>(session: &mut Session<P>, command: &MacroCommand, json: bool) -> Result<()> {
+    use macros::Change;
+    let wanted;
+    let (slot, change, unlock, discard) = match command {
+        MacroCommand::List => {
+            let list = macros::list(session)?;
+            if json {
+                print_json(&macros::list_json(&list));
+            } else {
+                print!("{}", macros::list_text(&list));
+            }
+            return Ok(());
+        }
+        MacroCommand::Get { slot, unlock } => {
+            require_unlock(session, unlock)?;
+            let catalog = behavior::Catalog::read(session)?;
+            print_macro(&macros::get(session, *slot)?, &catalog, json);
+            return Ok(());
+        }
+        MacroCommand::Defaults(MacroDefaultsCommand::Get) => {
+            let settings = macros::defaults(session)?;
+            macros::require_api(&settings)?;
+            print_macro_defaults(&settings, json);
+            return Ok(());
+        }
+        MacroCommand::Defaults(MacroDefaultsCommand::Set {
+            assignments,
+            unlock,
+            discard,
+        }) => {
+            let tap_ms = macros::parse_defaults(assignments)?;
+            require_unlock(session, unlock)?;
+            let settings = macros::set_defaults(session, tap_ms, discard.discard_unsaved)?;
+            print_macro_defaults(&settings, json);
+            return Ok(());
+        }
+        MacroCommand::Add(args) => {
+            wanted = macros::parse(&args.settings, true)?;
+            (args.slot, Change::Add(&wanted), &args.unlock, &args.discard)
+        }
+        MacroCommand::Set(args) => {
+            wanted = macros::parse(&args.settings, false)?;
+            (args.slot, Change::Set(&wanted), &args.unlock, &args.discard)
+        }
+        MacroCommand::Delete {
+            slot,
+            unlock,
+            discard,
+        } => (*slot, Change::Delete, unlock, discard),
+    };
+    require_unlock(session, unlock)?;
+    let catalog = behavior::Catalog::read(session)?;
+    let state = macros::change(session, &catalog, slot, &change, discard.discard_unsaved)?;
+    if matches!(change, Change::Delete) {
+        if json {
+            print_json(&macros::to_json(&state, &catalog));
+        }
+        return Ok(());
+    }
+    print_macro(&state, &catalog, json);
+    Ok(())
+}
+
+fn print_macro(state: &proto::runtime_macro::MacroDetail, catalog: &behavior::Catalog, json: bool) {
+    if json {
+        print_json(&macros::to_json(state, catalog));
+    } else {
+        print!("{}", macros::to_text(state, catalog));
+    }
+    if state.unsaved {
+        eprintln!("注意: 保存していない変更を含みます。");
+    }
+}
+
+fn print_macro_defaults(settings: &proto::runtime_macro::MacroGlobalSettings, json: bool) {
+    if json {
+        print_json(&serde_json::json!({ "tap_ms": settings.tap_ms }));
+    } else {
+        println!("tap_ms={}", settings.tap_ms);
+    }
+    if settings.unsaved {
+        eprintln!("注意: 保存していない変更を含みます。");
+    }
 }
 
 fn print_combo(state: &proto::runtime_combo::Combo, catalog: &behavior::Catalog, json: bool) {

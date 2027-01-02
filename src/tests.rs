@@ -11,10 +11,12 @@ use crate::behavior::SUBSYSTEM as BEHAVIORS;
 use crate::combo::SUBSYSTEM as COMBOS;
 use crate::error::Kind;
 use crate::local::Settings;
+use crate::macros::SUBSYSTEM as MACROS;
 use crate::proto::display as ds;
 use crate::proto::pmw3610 as ps;
 use crate::proto::runtime_behaviors as rb;
 use crate::proto::runtime_combo as cb;
+use crate::proto::runtime_macro as mb;
 use crate::proto::trackball as pb;
 use crate::proto::virtual_touchpad as vt;
 use crate::proto::zmk::{behaviors, core, custom, meta, studio};
@@ -28,6 +30,7 @@ const SENSOR_INDEX: u32 = 11;
 const DISPLAY_INDEX: u32 = 13;
 const TOUCHPAD_INDEX: u32 = 15;
 const COMBOS_INDEX: u32 = 17;
+const MACROS_INDEX: u32 = 19;
 
 const KEY_PRESS: u32 = 1;
 const LAYER: u32 = 2;
@@ -61,6 +64,36 @@ struct Keyboard {
     sensor: Sensor,
     display: Display,
     combos: Combos,
+    macros: Macros,
+}
+
+struct Macros {
+    slots: Vec<mb::MacroDetail>,
+    saved: Option<Vec<mb::MacroDetail>>,
+    staged: Vec<mb::MacroStep>,
+    defaults: mb::MacroGlobalSettings,
+}
+
+impl Macros {
+    fn new() -> Self {
+        Self {
+            slots: (0..8)
+                .map(|slot| mb::MacroDetail {
+                    slot,
+                    ..Default::default()
+                })
+                .collect(),
+            saved: None,
+            staged: vec![],
+            defaults: mb::MacroGlobalSettings {
+                tap_ms: 30,
+                max_entries: 8,
+                pool_bytes_total: 1024,
+                api_version: 1,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 struct Combos {
@@ -469,6 +502,7 @@ impl Keyboard {
             sensor: Sensor::new(),
             display: Display::new(),
             combos: Combos::new(),
+            macros: Macros::new(),
         }
     }
 
@@ -697,6 +731,122 @@ impl Keyboard {
         }
     }
 
+    fn macros(&mut self, request: mb::request::RequestType) -> Option<mb::response::ResponseType> {
+        use mb::request::RequestType as Request;
+        use mb::response::ResponseType as Response;
+        let error = |code: mb::ErrorCode| {
+            Some(Response::Error(mb::ErrorResponse {
+                message: "error".into(),
+                code: code.into(),
+            }))
+        };
+        let status = |affected_count| {
+            Some(Response::Status(mb::StatusResponse {
+                affected_count,
+                ..Default::default()
+            }))
+        };
+        let settings = |settings| {
+            Some(Response::GetMacroGlobalSettings(
+                mb::GetMacroGlobalSettingsResponse {
+                    settings: Some(settings),
+                },
+            ))
+        };
+        let detail = |detail: &mb::MacroDetail| {
+            Some(Response::GetMacro(mb::GetMacroResponse {
+                r#macro: Some(detail.clone()),
+            }))
+        };
+        match request {
+            Request::GetMacroGlobalSettings(_) => settings(self.macros.defaults),
+            Request::ListMacros(_) => Some(Response::ListMacros(mb::ListMacrosResponse {
+                macros: self
+                    .macros
+                    .slots
+                    .iter()
+                    .filter(|it| !it.name.is_empty())
+                    .map(|it| mb::MacroSummary {
+                        slot: it.slot,
+                        name: it.name.clone(),
+                        encoded_size: it.encoded_size,
+                        has_unsaved_changes: it.unsaved,
+                    })
+                    .collect(),
+                max_macro_bytes: 256,
+                max_name_length: 24,
+            })),
+            _ if self.locked => error(mb::ErrorCode::Locked),
+            Request::GetMacro(get) => detail(&self.macros.slots[get.slot as usize]),
+            Request::DiscardMacros(_) => {
+                if let Some(saved) = self.macros.saved.take() {
+                    self.macros.slots = saved;
+                }
+                status(1)
+            }
+            Request::StageMacroSteps(stage) => {
+                if stage.offset == 0 {
+                    self.macros.staged.clear();
+                }
+                if stage.offset as usize != self.macros.staged.len() {
+                    return error(mb::ErrorCode::InvalidArgument);
+                }
+                self.macros.staged.extend(stage.steps);
+                status(self.macros.staged.len() as u32)
+            }
+            Request::ApplyMacro(apply) => {
+                let staged = std::mem::take(&mut self.macros.staged);
+                let old = &mut self.macros.slots[apply.slot as usize];
+                if apply
+                    .staged_step_count
+                    .is_some_and(|count| count as usize != staged.len())
+                {
+                    return error(mb::ErrorCode::InvalidArgument);
+                }
+                if old.unsaved {
+                    return error(mb::ErrorCode::UnsavedChanges);
+                }
+                if apply.expected_revision != Some(old.revision) {
+                    return error(mb::ErrorCode::Conflict);
+                }
+                if self.lost == Lost::Request {
+                    return None;
+                }
+                self.applied += 1;
+                old.revision += 1;
+                if apply.remove {
+                    old.name.clear();
+                    old.steps.clear();
+                    old.encoded_size = 0;
+                }
+                if let Some(name) = apply.name {
+                    old.name = name;
+                }
+                if apply.staged_step_count.is_some() {
+                    old.steps = staged;
+                    old.encoded_size = 100;
+                }
+                let new = old.clone();
+                (self.lost != Lost::Response).then(|| detail(&new))?
+            }
+            Request::ApplyMacroGlobalSettings(apply) => {
+                let old = &mut self.macros.defaults;
+                if apply.expected_revision != Some(old.revision) {
+                    return error(mb::ErrorCode::Conflict);
+                }
+                if self.lost == Lost::Request {
+                    return None;
+                }
+                self.applied += 1;
+                old.revision += 1;
+                old.tap_ms = apply.tap_ms.unwrap();
+                let new = *old;
+                (self.lost != Lost::Response).then(|| settings(new))?
+            }
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+
     fn answer(&mut self, request: studio::Request) -> Option<studio::request_response::Subsystem> {
         use studio::request::Subsystem as Request;
         use studio::request_response::Subsystem as Response;
@@ -735,6 +885,7 @@ impl Keyboard {
                                     (DISPLAY_INDEX, ds::Settings::SUBSYSTEM),
                                     (TOUCHPAD_INDEX, vt::Settings::SUBSYSTEM),
                                     (COMBOS_INDEX, COMBOS),
+                                    (MACROS_INDEX, MACROS),
                                 ]
                                 .map(|(index, name)| custom::CustomSubsystemInfo {
                                     index,
@@ -768,6 +919,19 @@ impl Keyboard {
                         };
                         custom::response::ResponseType::Call(custom::CallResponse {
                             subsystem_index: COMBOS_INDEX,
+                            payload: response.encode_to_vec(),
+                        })
+                    }
+                    custom::request::RequestType::Call(call)
+                        if call.subsystem_index == MACROS_INDEX =>
+                    {
+                        let request = mb::Request::decode(call.payload.as_slice()).unwrap();
+                        assert!(call.payload.len() <= 192);
+                        let response = mb::Response {
+                            response_type: Some(self.macros(request.request_type?)?),
+                        };
+                        custom::response::ResponseType::Call(custom::CallResponse {
+                            subsystem_index: MACROS_INDEX,
                             payload: response.encode_to_vec(),
                         })
                     }
@@ -883,6 +1047,8 @@ impl Write for &mut Keyboard {
             let Some(payload) = self.input.push(byte) else {
                 continue;
             };
+            let size = frame(&payload).len();
+            assert!(size <= 192, "{size} bytes overflow the receive buffer");
             let request = studio::Request::decode(payload.as_slice()).unwrap();
             let request_id = request.request_id;
             let Some(subsystem) = self.answer(request) else {
@@ -1008,6 +1174,7 @@ fn reads_the_device() {
         [
             SENSOR,
             COMBOS,
+            MACROS,
             BEHAVIORS,
             vt::Settings::SUBSYSTEM,
             ds::Settings::SUBSYSTEM,
@@ -1812,9 +1979,10 @@ fn creates_changes_and_deletes_a_combo() {
 #[test]
 fn sends_the_largest_combo() {
     let mut keyboard = Keyboard::new();
+    // The framing escapes a byte of each "に".
     let positions: Vec<_> = (26..42).map(|position| position.to_string()).collect();
     let positions = format!("positions={}", positions.join(","));
-    let name = format!("name={}", "あ".repeat(21));
+    let name = format!("name={}", "に".repeat(21));
     let args = [
         "add",
         "7",
@@ -1950,4 +2118,273 @@ fn handles_combos_that_cannot_run_and_older_firmware() {
         assert_eq!(combo(&mut keyboard, args), Err(Kind::Failed), "{args:?}");
     }
     assert_eq!(keyboard.applied, 2);
+}
+
+fn macros(keyboard: &mut Keyboard, args: &[&str], input: &str) -> Result<(), Kind> {
+    let args = [&["rokibo", "macro"], args].concat();
+    let Ok(mut cli) = Cli::try_parse_from(args) else {
+        return Err(Kind::Usage);
+    };
+    if let Some((settings, single)) = cli.command.expandable() {
+        crate::stdin::expand(settings, single, input.as_bytes()).map_err(|error| error.kind)?;
+    }
+    let Command::Macro(command) = cli.command else {
+        unreachable!()
+    };
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    crate::macros(&mut session, &command, false).map_err(|error| error.kind)
+}
+
+/// What `macro get` prints, and its JSON.
+fn printed_macro(keyboard: &mut Keyboard, slot: u32) -> (String, serde_json::Value) {
+    let mut session = Session::open(keyboard).unwrap();
+    let catalog = crate::behavior::Catalog::read(&mut session).unwrap();
+    let state = crate::macros::get(&mut session, slot).unwrap();
+    (
+        crate::macros::to_text(&state, &catalog),
+        crate::macros::to_json(&state, &catalog),
+    )
+}
+
+#[test]
+fn creates_changes_and_deletes_a_macro() {
+    let mut keyboard = Keyboard::new();
+    let set = ["set", "3", "name=B"];
+    assert_eq!(macros(&mut keyboard, &set, ""), Err(Kind::Failed));
+    let add = [
+        "add",
+        "3",
+        "name=署名",
+        "text:a=Z ~ ",
+        "step=delay:100",
+        "press:key:LSHFT",
+        "tap:Momentary Layer:1",
+        "release:key:LSHFT",
+        "keys:A,LSHFT+N1, ENTER",
+    ];
+    macros(&mut keyboard, &add, "").unwrap();
+    assert_eq!(macros(&mut keyboard, &add, ""), Err(Kind::Failed));
+    let (text, json) = printed_macro(&mut keyboard, 3);
+    assert_eq!(
+        text,
+        "name=署名\nstep=text:a=Z ~ \nstep=delay:100\nstep=press:key:LSHFT\n\
+         step=tap:Momentary Layer:1\nstep=release:key:LSHFT\nstep=keys:A,LSHFT+N1,RET\n"
+    );
+    assert_eq!(json["settings"]["steps"][1], "delay:100");
+
+    // The output of get works as the input of add, whose own arguments come along.
+    macros(&mut keyboard, &["add", "4", "name=写し", "-"], &text).unwrap();
+    assert_eq!(keyboard.macros.slots[4].name, "写し");
+    let twice = ["add", "5", "name=A", "name=B", "-"];
+    assert_eq!(macros(&mut keyboard, &twice, &text), Err(Kind::Usage));
+    let both = ["add", "5", "name=A", "delay:1", "-", "delay:2"];
+    macros(&mut keyboard, &both, "name=B\nstep=text:b\n").unwrap();
+    assert_eq!(
+        printed_macro(&mut keyboard, 5).0,
+        "name=A\nstep=delay:1\nstep=text:b\nstep=delay:2\n"
+    );
+    let steps = keyboard.macros.slots[3].steps.clone();
+    assert_eq!(keyboard.macros.slots[4].steps, steps);
+
+    // A new name keeps the steps, and new steps keep the name.
+    macros(&mut keyboard, &set, "").unwrap();
+    assert_eq!(keyboard.macros.slots[3].steps, steps);
+    macros(&mut keyboard, &["set", "3", "tap:key:B"], "").unwrap();
+    assert_eq!(
+        printed_macro(&mut keyboard, 3).0,
+        "name=B\nstep=tap:key:B\n"
+    );
+
+    macros(&mut keyboard, &["list"], "").unwrap();
+    macros(&mut keyboard, &["delete", "3"], "").unwrap();
+    for command in ["get", "delete"] {
+        let args = [command, "3"];
+        assert_eq!(macros(&mut keyboard, &args, ""), Err(Kind::Failed));
+    }
+    macros(&mut keyboard, &["get", "4"], "").unwrap();
+}
+
+#[test]
+fn types_every_character_of_a_us_layout() {
+    let mut keyboard = Keyboard::new();
+    let printable: Vec<_> = (b' '..=b'~').map(char::from).collect();
+    for part in printable.chunks(60) {
+        let text: String = part.iter().collect();
+        let args = ["set", "0", &format!("text:{text}")];
+        keyboard.macros.slots[0].name = "A".into();
+        macros(&mut keyboard, &args, "").unwrap();
+        assert_eq!(
+            printed_macro(&mut keyboard, 0).0,
+            format!("name=A\nstep=text:{text}\n")
+        );
+    }
+    let args = ["set", "0", "text:aA1!-_/?"];
+    macros(&mut keyboard, &args, "").unwrap();
+    let step = keyboard.macros.slots[0].steps[0].step.clone().unwrap();
+    let mb::macro_step::Step::KeyTapSequence(keys) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        keys.packed_keys,
+        [0x04, 0x84, 0x1e, 0x9e, 0x2d, 0xad, 0x38, 0xb8]
+    );
+}
+
+#[test]
+fn splits_a_long_macro_into_requests() {
+    let mut keyboard = Keyboard::new();
+    let steps = "delay:4294967295\n".repeat(42);
+    let args = ["add", "0", "name=123456789012345678901234", "-"];
+    macros(&mut keyboard, &args, &steps).unwrap();
+    assert_eq!(keyboard.macros.slots[0].steps.len(), 42);
+    // 253 bytes fit, 259 do not.
+    let args = ["set", "0", "-"];
+    let steps = "delay:4294967295\n".repeat(43);
+    assert_eq!(macros(&mut keyboard, &args, &steps), Err(Kind::Usage));
+
+    let text = "a".repeat(64);
+    macros(&mut keyboard, &["set", "0", &format!("text:{text}")], "").unwrap();
+    let args = ["set", "0", &format!("text:{text}"), "delay:1"];
+    assert_eq!(macros(&mut keyboard, &args, ""), Err(Kind::Usage));
+    assert_eq!(keyboard.applied, 2);
+}
+
+#[test]
+fn refuses_wrong_macro_arguments_before_unlocking() {
+    let mut keyboard = Keyboard::new();
+    keyboard.locked = true;
+    for args in [
+        &["add", "0", "name=A"][..],
+        &["add", "0", "tap:key:A"],
+        &["add", "name=A", "tap:key:A"],
+        &["set", "0"],
+        &["set", "0", "name="],
+        &["set", "0", "name=1234567890123456789012345"],
+        &["set", "0", "name=A", "name=B"],
+        &["set", "0", "step=Hello"],
+        &["set", "0", "step=wait:1"],
+        &["set", "0", "Hello"],
+        &["set", "0", "nmae=Hello"],
+        &["set", "0", "text:"],
+        &["set", "0", "text:あ"],
+        &["set", "0", "text:a\nb"],
+        &["set", "0", "keys:"],
+        &["set", "0", "keys:F1"],
+        &["set", "0", "keys:LCTRL+A"],
+        &["set", "0", "delay:-1"],
+        &["set", "0", "-"],
+        &["defaults", "set", "tap_ms=10001"],
+        &["defaults", "set", "tap_ms=1", "tap_ms=2"],
+        &["defaults", "set", "name=1"],
+    ] {
+        assert_eq!(
+            macros(&mut keyboard, args, ""),
+            Err(Kind::Usage),
+            "{args:?}"
+        );
+    }
+    for args in [
+        &["get", "0"][..],
+        &["set", "0", "name=A"],
+        &["delete", "0"],
+        &["defaults", "set", "tap_ms=60"],
+    ] {
+        assert_eq!(
+            macros(&mut keyboard, args, ""),
+            Err(Kind::Locked),
+            "{args:?}"
+        );
+    }
+    macros(&mut keyboard, &["list"], "").unwrap();
+    macros(&mut keyboard, &["defaults", "get"], "").unwrap();
+
+    keyboard.locked = false;
+    macros(&mut keyboard, &["add", "1", "name=Taken", "tap:key:A"], "").unwrap();
+    for args in [
+        &["get", "8"][..],
+        &["add", "0", "name=A", "tap:Nope"],
+        &["add", "0", "name=Taken", "tap:key:A"],
+    ] {
+        assert_eq!(
+            macros(&mut keyboard, args, ""),
+            Err(Kind::Usage),
+            "{args:?}"
+        );
+    }
+    // 9 bytes of steps, 1 of the name and 7 of overhead.
+    let add = ["add", "0", "name=A", "text:abcdef"];
+    keyboard.macros.defaults.pool_bytes_used = 1024 - 16;
+    assert_eq!(macros(&mut keyboard, &add, ""), Err(Kind::Usage));
+    assert_eq!(keyboard.applied, 1);
+    keyboard.macros.defaults.pool_bytes_used = 1024 - 17;
+    macros(&mut keyboard, &add, "").unwrap();
+}
+
+#[test]
+fn discards_unsaved_macros_only_when_told_to() {
+    let mut keyboard = Keyboard::new();
+    for (slot, name) in [("0", "name=A"), ("1", "name=B")] {
+        macros(&mut keyboard, &["add", slot, name, "tap:key:A"], "").unwrap();
+    }
+    keyboard.macros.saved = Some(keyboard.macros.slots.clone());
+    keyboard.macros.slots[0].name = "Staged".into();
+    keyboard.macros.slots[0].unsaved = true;
+    keyboard.macros.slots[0].revision += 1;
+    // Another macro's unsaved changes do not matter.
+    macros(&mut keyboard, &["set", "1", "delay:1"], "").unwrap();
+    keyboard.macros.saved.as_mut().unwrap()[1] = keyboard.macros.slots[1].clone();
+    let args = ["set", "0", "tap:key:B"];
+    assert_eq!(macros(&mut keyboard, &args, ""), Err(Kind::Conflict));
+    let refused = ["set", "0", "--discard-unsaved", "tap:Nope"];
+    assert_eq!(macros(&mut keyboard, &refused, ""), Err(Kind::Usage));
+    assert_eq!(keyboard.macros.slots[0].name, "Staged");
+    let args = [&args[..], &["--discard-unsaved"]].concat();
+    macros(&mut keyboard, &args, "").unwrap();
+    assert_eq!(
+        printed_macro(&mut keyboard, 0).0,
+        "name=A\nstep=tap:key:B\n"
+    );
+}
+
+#[test]
+fn checks_the_macro_when_the_response_is_lost() {
+    for args in [
+        &["set", "0", "name=B", "delay:5"][..],
+        &["delete", "0"],
+        &["defaults", "set", "tap_ms=60"],
+    ] {
+        let mut keyboard = Keyboard::new();
+        macros(&mut keyboard, &["add", "0", "name=A", "tap:key:A"], "").unwrap();
+        keyboard.lost = Lost::Request;
+        assert_eq!(
+            macros(&mut keyboard, args, ""),
+            Err(Kind::Failed),
+            "{args:?}"
+        );
+        keyboard.lost = Lost::Response;
+        assert_eq!(macros(&mut keyboard, args, ""), Ok(()), "{args:?}");
+        assert_eq!(keyboard.applied, 2, "the request is not repeated");
+    }
+}
+
+#[test]
+fn refuses_macros_of_older_firmware() {
+    let mut keyboard = Keyboard::new();
+    keyboard.macros.defaults.api_version = 0;
+    macros(&mut keyboard, &["list"], "").unwrap();
+    for args in [
+        &["get", "0"][..],
+        &["add", "0", "name=A", "tap:key:A"],
+        &["delete", "0"],
+        &["defaults", "get"],
+        &["defaults", "set", "tap_ms=60"],
+    ] {
+        assert_eq!(
+            macros(&mut keyboard, args, ""),
+            Err(Kind::Failed),
+            "{args:?}"
+        );
+    }
+    assert_eq!(keyboard.applied, 0);
 }

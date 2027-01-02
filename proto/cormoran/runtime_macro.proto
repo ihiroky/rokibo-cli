@@ -1,0 +1,246 @@
+syntax = "proto3";
+
+package cormoran.runtime_macro;
+
+// A macro's whole lifecycle lives on this subsystem: CreateMacro/DeleteMacro/
+// RenameMacro address a macro by its NAME, and the step-level editing RPCs
+// address it by its SLOT number. A client never needs to know how macros are
+// stored (they happen to be zmk-feature-custom-settings keyspace entries under
+// the "macro/" prefix) - this keeps the storage an implementation detail and
+// avoids the client having to drive the generic custom-settings RPC directly.
+//
+// The operational RPCs (get/set-step-count/set-step/append-step) address a
+// macro by its `slot` number - the same numeric index the keymap behavior
+// binding uses to play it. A macro's slot is only known for certain by reading
+// its `slot` field from ListMacrosResponse or MacroDetail (e.g. right after
+// creating it with CreateMacro, then finding it by name in ListMacros).
+
+message ListMacrosRequest {}
+
+// Since api_version 1, every slot has an answer. An unused one has an empty name.
+message GetMacroRequest { uint32 slot = 1; }
+
+message GetMacroGlobalSettingsRequest {}
+
+message MacroSummary {
+    uint32 slot = 1;
+    string name = 2;
+    uint32 encoded_size = 3;
+    // True when the macro has an in-memory-only change not yet written to
+    // flash (a memory-mode create/edit, or a value that differs from the
+    // persisted one). Cleared by SaveMacros / DiscardMacros. A devicetree
+    // default that has never been saved also reports true, since it lives
+    // only in memory until the user saves it.
+    bool has_unsaved_changes = 4;
+}
+
+message BehaviorBinding {
+    uint32 behavior_id = 1;
+    uint32 param1 = 2;
+    uint32 param2 = 3;
+}
+
+message DelayStep { uint32 delay_ms = 1; }
+
+message KeyTapSequenceStep { bytes packed_keys = 1; }
+
+message MacroStep {
+    oneof step {
+        BehaviorBinding down = 1;
+        BehaviorBinding up = 2;
+        BehaviorBinding tap = 3;
+        DelayStep delay = 4;
+        KeyTapSequenceStep key_tap_sequence = 5;
+    }
+}
+
+message MacroDetail {
+    uint32 slot = 1;
+    string name = 2;
+    repeated MacroStep steps = 3;
+    uint32 encoded_size = 4;
+
+    // This fork numbers its additions from 50, clear of upstream's sequence.
+    // Equal revisions mean equal macros.
+    uint32 revision = 50;
+    // Another request changed this macro in RAM without saving it.
+    bool unsaved = 51;
+}
+
+message SetMacroStepCountRequest {
+    uint32 slot = 1;
+    uint32 step_count = 2;
+    bool persist = 3;
+}
+
+message SetMacroStepRequest {
+    uint32 slot = 1;
+    uint32 step_index = 2;
+    MacroStep step = 3;
+    bool persist = 4;
+}
+
+message AppendMacroStepRequest {
+    uint32 slot = 1;
+    MacroStep step = 2;
+    bool persist = 3;
+}
+
+// Create a new, empty macro named `name`. The new macro claims whatever
+// keyspace slot is currently free; read it back from ListMacros to learn its
+// slot, then add steps with AppendMacroStep. `persist` writes the new entry
+// straight to flash (otherwise it lives in memory until SaveMacros).
+message CreateMacroRequest {
+    string name = 1;
+    bool persist = 2;
+}
+
+// Delete the macro named `name`, freeing its slot and erasing any persisted
+// record.
+message DeleteMacroRequest { string name = 1; }
+
+// Rename `old_name` to `new_name`, keeping the body. The old entry is left
+// untouched if the rename cannot complete, so a rename never loses data. The
+// macro's slot is NOT guaranteed to be preserved (the renamed entry claims
+// whatever slot is free).
+message RenameMacroRequest {
+    string old_name = 1;
+    string new_name = 2;
+    bool persist = 3;
+}
+
+// Reset the macro at `slot` to its compile-time (devicetree) state: if a
+// `cormoran,runtime-macro-default` node declares a macro whose name matches
+// this macro's, overwrite the body with that default; otherwise (no such
+// compile-time default) delete the macro entirely - "reset" of a macro that
+// only ever existed at runtime means removing it. `persist` writes the reset
+// result straight to flash (otherwise it lives in memory until SaveMacros /
+// is re-seeded from the devicetree next boot).
+message ResetMacroRequest {
+    uint32 slot = 1;
+    bool persist = 2;
+}
+
+message SetTapMsRequest {
+    uint32 tap_ms = 1;
+    bool persist = 2;
+}
+
+// Since api_version 1. Collects the steps for an ApplyMacroRequest, without
+// touching any macro. Answers with a StatusResponse whose affected_count is the
+// number of steps collected so far. The steps are dropped by ApplyMacroRequest,
+// whether it succeeds or not, by an invalid step, and when Studio gets locked.
+message StageMacroStepsRequest {
+    // The number of steps collected so far. 0 starts over.
+    uint32 offset = 1;
+    repeated MacroStep steps = 2;
+}
+
+// Since api_version 1. Stores one macro with a single write, or changes nothing.
+// Answers with the resulting GetMacroResponse. Unset fields stay as they are. An
+// unused slot needs name and staged_step_count. Changes to this macro that another
+// request left unsaved must be saved or discarded first.
+message ApplyMacroRequest {
+    uint32 slot = 1;
+    // MacroDetail.revision the change is based on. If unset, skips the conflict check.
+    optional uint32 expected_revision = 2;
+    optional string name = 3;
+    // Replaces the steps with the collected ones, which must be this many.
+    optional uint32 staged_step_count = 4;
+    // Empties the slot. Not together with the two fields above.
+    bool remove = 5;
+}
+
+// Since api_version 1. Stores the given global settings, or changes nothing.
+// Answers with the resulting GetMacroGlobalSettingsResponse.
+message ApplyMacroGlobalSettingsRequest {
+    optional uint32 expected_revision = 1;
+    optional uint32 tap_ms = 2;
+}
+
+message SaveMacrosRequest {}
+
+message DiscardMacrosRequest {}
+
+message Request {
+    reserved 3, 8; // formerly set_macro_name, delete_macro (early designs) -
+                   // superseded by rename_macro/delete_macro below
+    oneof request_type {
+        ListMacrosRequest list_macros = 1;
+        GetMacroRequest get_macro = 2;
+        SetMacroStepCountRequest set_macro_step_count = 4;
+        GetMacroGlobalSettingsRequest get_macro_global_settings = 5;
+        SetTapMsRequest set_tap_ms = 6;
+        SetMacroStepRequest set_macro_step = 7;
+        SaveMacrosRequest save_macros = 9;
+        DiscardMacrosRequest discard_macros = 10;
+        AppendMacroStepRequest append_macro_step = 11;
+        CreateMacroRequest create_macro = 12;
+        DeleteMacroRequest delete_macro = 13;
+        RenameMacroRequest rename_macro = 14;
+        ResetMacroRequest reset_macro = 15;
+        StageMacroStepsRequest stage_macro_steps = 50;
+        ApplyMacroRequest apply_macro = 51;
+        ApplyMacroGlobalSettingsRequest apply_macro_global_settings = 52;
+    }
+}
+
+// The numbers match ErrorCode in the rokibo__trackball subsystem.
+enum ErrorCode {
+    ERROR_CODE_UNSPECIFIED = 0;
+    ERROR_CODE_LOCKED = 1;
+    ERROR_CODE_INVALID_ARGUMENT = 2;
+    ERROR_CODE_CONFLICT = 3;
+    ERROR_CODE_UNSAVED_CHANGES = 4;
+    ERROR_CODE_UNSUPPORTED = 5;
+    ERROR_CODE_STORAGE_FAILED = 6;
+    ERROR_CODE_STATE_UNKNOWN = 7;
+    ERROR_CODE_PERIPHERAL_UNAVAILABLE = 8;
+}
+
+message ErrorResponse {
+    // For logs. Clients decide by code.
+    string message = 1;
+    ErrorCode code = 50;
+}
+
+message StatusResponse {
+    uint32 affected_count = 1;
+    string message = 2;
+}
+
+message ListMacrosResponse {
+    repeated MacroSummary macros = 1;
+    uint32 max_macro_bytes = 2;
+    uint32 max_name_length = 3;
+}
+
+message GetMacroResponse { MacroDetail macro = 1; }
+
+message MacroGlobalSettings {
+    uint32 tap_ms = 1;
+    uint32 max_entries = 2;
+    uint32 key_press_behavior_id = 3;
+    // Shared macro name+body pool budget (CONFIG_ZMK_RUNTIME_MACRO_POOL_BYTES)
+    // and the bytes currently occupied by every macro combined.
+    uint32 pool_bytes_total = 4;
+    uint32 pool_bytes_used = 5;
+
+    // 0 or absent: firmware without the Apply requests, error codes and revisions.
+    uint32 api_version = 50;
+    // These two cover tap_ms only.
+    uint32 revision = 51;
+    bool unsaved = 52;
+}
+
+message GetMacroGlobalSettingsResponse { MacroGlobalSettings settings = 1; }
+
+message Response {
+    oneof response_type {
+        ErrorResponse error = 1;
+        StatusResponse status = 2;
+        ListMacrosResponse list_macros = 3;
+        GetMacroResponse get_macro = 4;
+        GetMacroGlobalSettingsResponse get_macro_global_settings = 5;
+    }
+}
