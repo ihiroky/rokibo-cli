@@ -73,6 +73,11 @@ struct Keyboard {
     macros: Macros,
     bluetooth: Bluetooth,
     keymap: Keymap,
+    resets: u32,
+    /// Stops a reset halfway.
+    fail_reset: bool,
+    /// The right half keeps its settings in a reset.
+    keep_sensor: bool,
 }
 
 /// The layers as they work now, and what is stored.
@@ -363,6 +368,7 @@ struct Sensor {
     connected: bool,
     api_version: u32,
     values: ps::SensorSettings,
+    defaults: ps::SensorSettings,
     staged: Option<ps::SensorSettings>,
     fail_with: Option<ps::ErrorCode>,
     relayed: u32,
@@ -372,21 +378,23 @@ struct Sensor {
 
 impl Sensor {
     fn new() -> Self {
+        let defaults = ps::SensorSettings {
+            cpi: Some(600),
+            report_interval_min_ms: Some(8),
+            run_downshift_ms: Some(128),
+            rest1_downshift_ms: Some(5000),
+            rest2_downshift_ms: Some(17000),
+            rest1_sample_ms: Some(40),
+            rest2_sample_ms: Some(100),
+            rest3_sample_ms: Some(300),
+            force_awake: Some(false),
+        };
         Self {
             source: 2,
             connected: true,
             api_version: 1,
-            values: ps::SensorSettings {
-                cpi: Some(600),
-                report_interval_min_ms: Some(8),
-                run_downshift_ms: Some(128),
-                rest1_downshift_ms: Some(5000),
-                rest2_downshift_ms: Some(17000),
-                rest1_sample_ms: Some(40),
-                rest2_sample_ms: Some(100),
-                rest3_sample_ms: Some(300),
-                force_awake: Some(false),
-            },
+            values: defaults,
+            defaults,
             staged: None,
             fail_with: None,
             relayed: 0,
@@ -400,7 +408,7 @@ impl Sensor {
             device_index: 0,
             settings_id: "ball".into(),
             values: Some(values),
-            defaults: Some(values),
+            defaults: Some(self.defaults),
             unsaved: self.staged.is_some(),
             revision: values.encode_to_vec().iter().fold(17, |sum, byte| {
                 sum.wrapping_mul(31u32).wrapping_add((*byte).into())
@@ -716,6 +724,9 @@ impl Keyboard {
             macros: Macros::new(),
             bluetooth: Bluetooth::new(),
             keymap: Keymap::new(),
+            resets: 0,
+            fail_reset: false,
+            keep_sensor: false,
         }
     }
 
@@ -1141,6 +1152,23 @@ impl Keyboard {
                             self.locked = *left > 0;
                         }
                         core::response::ResponseType::GetLockState(state)
+                    }
+                    core::request::RequestType::ResetSettings(_) => {
+                        if self.locked {
+                            return Some(unlock_required());
+                        }
+                        if self.lost == Lost::Request {
+                            return None;
+                        }
+                        self.resets += 1;
+                        if !self.keep_sensor {
+                            self.sensor.values = self.sensor.defaults;
+                            self.sensor.staged = None;
+                        }
+                        if self.lost == Lost::Response {
+                            return None;
+                        }
+                        core::response::ResponseType::ResetSettings(!self.fail_reset)
                     }
                     _ => return None,
                 };
@@ -3032,4 +3060,73 @@ fn renames_a_layer() {
     assert_eq!(kind(keymap(&mut keyboard, &args, "")), Err(Kind::Unknown));
     keyboard.keymap.lost = Some(("save", Lost::Response));
     assert_eq!(kind(keymap(&mut keyboard, &args, "")), Err(Kind::Unknown));
+}
+
+fn reset(keyboard: &mut Keyboard, args: &[&str]) -> Result<(), Kind> {
+    let args = [&["rokibo", "reset"], args].concat();
+    let Command::Reset { yes, unlock } = Cli::try_parse_from(args).unwrap().command else {
+        unreachable!()
+    };
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    session.reset_timeout = Duration::from_millis(60);
+    let result = crate::reset(&mut session, yes, &unlock).map_err(|error| error.kind);
+    assert_eq!(session.timeout, Duration::from_millis(30));
+    result
+}
+
+/// A keyboard with a changed sensor setting.
+fn changed_keyboard() -> Keyboard {
+    let mut keyboard = Keyboard::new();
+    keyboard.api_version = 2;
+    keyboard.sensor.values.cpi = Some(1200);
+    keyboard
+}
+
+#[test]
+fn resets_through_the_dongle_or_directly() {
+    for source in [0, 2] {
+        let mut keyboard = changed_keyboard();
+        keyboard.sensor.source = source;
+        assert_eq!(reset(&mut keyboard, &["--yes"]), Ok(()));
+        assert_eq!(keyboard.resets, 1);
+        assert_eq!(keyboard.sensor.values.cpi, Some(600));
+    }
+}
+
+#[test]
+fn refuses_to_reset_without_changing_anything() {
+    let mut keyboard = changed_keyboard();
+    assert_eq!(reset(&mut keyboard, &[]), Err(Kind::Usage));
+    keyboard.locked = true;
+    assert_eq!(reset(&mut keyboard, &[]), Err(Kind::Usage));
+    assert_eq!(reset(&mut keyboard, &["--yes"]), Err(Kind::Locked));
+    keyboard.locked = false;
+    keyboard.sensor.connected = false;
+    assert_eq!(reset(&mut keyboard, &["--yes"]), Err(Kind::Failed));
+    keyboard.sensor.connected = true;
+    keyboard.api_version = 1;
+    assert_eq!(reset(&mut keyboard, &["--yes"]), Err(Kind::Failed));
+    assert_eq!(keyboard.resets, 0);
+
+    keyboard.api_version = 2;
+    keyboard.locked = true;
+    keyboard.unlock_after = Some(2);
+    assert_eq!(reset(&mut keyboard, &["--yes", "--wait-unlock"]), Ok(()));
+    assert_eq!(keyboard.resets, 1);
+}
+
+#[test]
+fn reports_an_unfinished_reset() {
+    for lost in [Lost::Request, Lost::Response] {
+        let mut keyboard = changed_keyboard();
+        keyboard.lost = lost;
+        assert_eq!(reset(&mut keyboard, &["--yes"]), Err(Kind::Unknown));
+    }
+    let mut keyboard = changed_keyboard();
+    keyboard.fail_reset = true;
+    assert_eq!(reset(&mut keyboard, &["--yes"]), Err(Kind::Unknown));
+    let mut keyboard = changed_keyboard();
+    keyboard.keep_sensor = true;
+    assert_eq!(reset(&mut keyboard, &["--yes"]), Err(Kind::Unknown));
 }

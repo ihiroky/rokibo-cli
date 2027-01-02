@@ -69,6 +69,8 @@ pub struct Session<P: Port> {
     /// Notifications since the last request.
     notifications: VecDeque<custom::CustomNotification>,
     pub timeout: Duration,
+    /// Erasing the flash takes longer than other requests: about 25 seconds were measured.
+    pub reset_timeout: Duration,
 }
 
 impl<P: Port> Session<P> {
@@ -80,6 +82,7 @@ impl<P: Port> Session<P> {
             subsystems: HashMap::new(),
             notifications: VecDeque::new(),
             timeout: Duration::from_secs(6),
+            reset_timeout: Duration::from_secs(60),
         };
         use custom::{request::RequestType, response::ResponseType};
         let list = RequestType::ListCustomSubsystems(custom::ListCustomSubsystemRequest {});
@@ -118,6 +121,18 @@ impl<P: Port> Session<P> {
             core::response::ResponseType::GetLockState(state) => {
                 Ok(state == core::LockState::ZmkStudioCoreLockStateLocked as i32)
             }
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Erases the stored settings. Returns false if the keyboard stopped halfway.
+    /// Needs an unlocked keyboard.
+    pub fn reset_settings(&mut self) -> Result<bool> {
+        let timeout = std::mem::replace(&mut self.timeout, self.reset_timeout);
+        let response = self.core(core::request::RequestType::ResetSettings(true));
+        self.timeout = timeout;
+        match response? {
+            core::response::ResponseType::ResetSettings(done) => Ok(done),
             _ => Err(unexpected()),
         }
     }
