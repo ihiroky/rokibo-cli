@@ -27,7 +27,7 @@
 
 ## 保存済みのキーが多いと、保存と初期化が遅くなる
 
-- 状態: ファームウェアのキャッシュで解消し、実機で確認済み。ihiroky/zmk-config-rokibo_rev2#53 はマージ待ち（2027-01-02）。対策と測定結果は [stored-keys-design.md](stored-keys-design.md)
+- 状態: ファームウェアのキャッシュで解消し、実機で確認済み。ihiroky/zmk-config-rokibo_rev2#53 をマージ済み（2027-01-02）。対策と測定結果は [stored-keys-design.md](stored-keys-design.md)
 
 ### 起きたこと（IPS 付きドングルで測定）
 
