@@ -8,11 +8,13 @@ use clap::{CommandFactory, Parser};
 use prost::Message;
 
 use crate::behavior::SUBSYSTEM as BEHAVIORS;
+use crate::combo::SUBSYSTEM as COMBOS;
 use crate::error::Kind;
 use crate::local::Settings;
 use crate::proto::display as ds;
 use crate::proto::pmw3610 as ps;
 use crate::proto::runtime_behaviors as rb;
+use crate::proto::runtime_combo as cb;
 use crate::proto::trackball as pb;
 use crate::proto::virtual_touchpad as vt;
 use crate::proto::zmk::{behaviors, core, custom, meta, studio};
@@ -25,6 +27,7 @@ const BEHAVIORS_INDEX: u32 = 9;
 const SENSOR_INDEX: u32 = 11;
 const DISPLAY_INDEX: u32 = 13;
 const TOUCHPAD_INDEX: u32 = 15;
+const COMBOS_INDEX: u32 = 17;
 
 const KEY_PRESS: u32 = 1;
 const LAYER: u32 = 2;
@@ -57,6 +60,42 @@ struct Keyboard {
     behaviors: Behaviors,
     sensor: Sensor,
     display: Display,
+    combos: Combos,
+}
+
+struct Combos {
+    slots: Vec<cb::Combo>,
+    /// What a discard goes back to.
+    saved: Option<Vec<cb::Combo>>,
+    defaults: cb::GlobalSettings,
+}
+
+impl Combos {
+    fn new() -> Self {
+        Self {
+            slots: (0..8)
+                .map(|index| cb::Combo {
+                    index,
+                    ..Default::default()
+                })
+                .collect(),
+            saved: None,
+            defaults: cb::GlobalSettings {
+                timeout_ms: 50,
+                max_combo: 8,
+                api_version: 1,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Changes a combo without saving it, as another client would.
+    fn stage(&mut self, slot: usize, name: &str) {
+        self.saved = Some(self.slots.clone());
+        self.slots[slot].name = name.into();
+        self.slots[slot].unsaved = true;
+        self.slots[slot].revision += 1;
+    }
 }
 
 /// The display and the touchpad answer the same way, so only the display does more than read.
@@ -429,6 +468,7 @@ impl Keyboard {
             },
             sensor: Sensor::new(),
             display: Display::new(),
+            combos: Combos::new(),
         }
     }
 
@@ -560,6 +600,103 @@ impl Keyboard {
         (self.lost != Lost::Response).then(|| Response::Behavior(self.behaviors.state(id)))
     }
 
+    fn combos(&mut self, request: cb::request::RequestType) -> Option<cb::response::ResponseType> {
+        use cb::request::RequestType as Request;
+        use cb::response::ResponseType as Response;
+        let error = |code: cb::ErrorCode| {
+            Some(Response::Error(cb::ErrorResponse {
+                message: "error".into(),
+                code: code.into(),
+            }))
+        };
+        let combo = |combo: &cb::Combo| {
+            Some(Response::GetCombo(cb::GetComboResponse {
+                combo: Some(combo.clone()),
+            }))
+        };
+        let settings = |settings: cb::GlobalSettings| {
+            Some(Response::GetGlobalSettings(cb::GetGlobalSettingsResponse {
+                settings: Some(settings),
+            }))
+        };
+        match request {
+            Request::GetGlobalSettings(_) => settings(self.combos.defaults),
+            Request::GetCombo(get) => combo(&self.combos.slots[get.index as usize]),
+            _ if self.locked => error(cb::ErrorCode::Locked),
+            Request::Discard(_) => {
+                if let Some(saved) = self.combos.saved.take() {
+                    self.combos.slots = saved;
+                }
+                Some(Response::Status(Default::default()))
+            }
+            Request::ApplyGlobalSettings(apply) => {
+                let old = &mut self.combos.defaults;
+                if apply.expected_revision != Some(old.revision) {
+                    return error(cb::ErrorCode::Conflict);
+                }
+                if self.lost == Lost::Request {
+                    return None;
+                }
+                self.applied += 1;
+                old.revision += 1;
+                old.timeout_ms = apply.timeout_ms.unwrap_or(old.timeout_ms);
+                old.slow_release = apply.slow_release.unwrap_or(old.slow_release);
+                old.require_prior_idle_ms = apply
+                    .require_prior_idle_ms
+                    .unwrap_or(old.require_prior_idle_ms);
+                let new = *old;
+                (self.lost != Lost::Response).then(|| settings(new))?
+            }
+            Request::ApplyCombo(apply) => {
+                let old = &mut self.combos.slots[apply.index as usize];
+                // The keyboard of this test has 42 keys.
+                if apply.key_positions.iter().any(|position| *position >= 42) {
+                    return error(cb::ErrorCode::InvalidArgument);
+                }
+                if old.unsaved {
+                    return error(cb::ErrorCode::UnsavedChanges);
+                }
+                if apply.expected_revision != Some(old.revision) {
+                    return error(cb::ErrorCode::Conflict);
+                }
+                if self.lost == Lost::Request {
+                    return None;
+                }
+                self.applied += 1;
+                let revision = old.revision + 1;
+                if apply.reset {
+                    *old = cb::Combo {
+                        index: apply.index,
+                        ..Default::default()
+                    };
+                } else {
+                    if old.key_positions.is_empty() {
+                        old.enabled = true;
+                    }
+                    if !apply.key_positions.is_empty() {
+                        old.key_positions = apply.key_positions;
+                    }
+                    old.set_source(cb::ComboSource::Runtime);
+                    old.behavior = apply.behavior.or(old.behavior);
+                    old.layer_mask = apply.layer_mask.unwrap_or(old.layer_mask);
+                    old.enabled = apply.enabled.unwrap_or(old.enabled);
+                    old.timeout_ms = apply.timeout_ms.unwrap_or(old.timeout_ms);
+                    old.require_prior_idle_ms = apply
+                        .require_prior_idle_ms
+                        .unwrap_or(old.require_prior_idle_ms);
+                    old.slow_release_override = apply
+                        .slow_release_override
+                        .unwrap_or(old.slow_release_override);
+                    old.name = apply.name.unwrap_or(std::mem::take(&mut old.name));
+                }
+                old.revision = revision;
+                let new = old.clone();
+                (self.lost != Lost::Response).then(|| combo(&new))?
+            }
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+
     fn answer(&mut self, request: studio::Request) -> Option<studio::request_response::Subsystem> {
         use studio::request::Subsystem as Request;
         use studio::request_response::Subsystem as Response;
@@ -597,6 +734,7 @@ impl Keyboard {
                                     (SENSOR_INDEX, SENSOR),
                                     (DISPLAY_INDEX, ds::Settings::SUBSYSTEM),
                                     (TOUCHPAD_INDEX, vt::Settings::SUBSYSTEM),
+                                    (COMBOS_INDEX, COMBOS),
                                 ]
                                 .map(|(index, name)| custom::CustomSubsystemInfo {
                                     index,
@@ -617,6 +755,19 @@ impl Keyboard {
                         };
                         custom::response::ResponseType::Call(custom::CallResponse {
                             subsystem_index: BEHAVIORS_INDEX,
+                            payload: response.encode_to_vec(),
+                        })
+                    }
+                    custom::request::RequestType::Call(call)
+                        if call.subsystem_index == COMBOS_INDEX =>
+                    {
+                        let request = cb::Request::decode(call.payload.as_slice()).unwrap();
+                        assert!(call.payload.len() <= 192);
+                        let response = cb::Response {
+                            response_type: Some(self.combos(request.request_type?)?),
+                        };
+                        custom::response::ResponseType::Call(custom::CallResponse {
+                            subsystem_index: COMBOS_INDEX,
                             payload: response.encode_to_vec(),
                         })
                     }
@@ -856,6 +1007,7 @@ fn reads_the_device() {
         session.subsystems(),
         [
             SENSOR,
+            COMBOS,
             BEHAVIORS,
             vt::Settings::SUBSYSTEM,
             ds::Settings::SUBSYSTEM,
@@ -1277,6 +1429,7 @@ fn subsystems_number_their_errors_the_same_way() {
             ps::ErrorCode::try_from(code).unwrap().as_str_name(),
             ds::ErrorCode::try_from(code).unwrap().as_str_name(),
             vt::ErrorCode::try_from(code).unwrap().as_str_name(),
+            cb::ErrorCode::try_from(code).unwrap().as_str_name(),
         ] {
             assert_eq!(other, name);
         }
@@ -1576,4 +1729,225 @@ fn discards_unsaved_display_changes_only_when_told_to() {
     .unwrap();
     assert_eq!(keyboard.display.values.logo_ms, Some(1));
     assert_eq!(keyboard.display.values.auto_off_seconds, Some(15));
+}
+
+fn combo(keyboard: &mut Keyboard, args: &[&str]) -> Result<(), Kind> {
+    let args = [&["rokibo", "combo"], args].concat();
+    let Ok(cli) = Cli::try_parse_from(args) else {
+        return Err(Kind::Usage);
+    };
+    let Command::Combo(command) = cli.command else {
+        unreachable!()
+    };
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    crate::combo(&mut session, &command, false).map_err(|error| error.kind)
+}
+
+/// What `combo get` prints, and its JSON.
+fn printed_combo(keyboard: &mut Keyboard, slot: u32) -> (String, serde_json::Value) {
+    let mut session = Session::open(keyboard).unwrap();
+    let catalog = crate::behavior::Catalog::read(&mut session).unwrap();
+    let state = crate::combo::get(&mut session, slot).unwrap();
+    (
+        crate::combo::to_text(&state, &catalog),
+        crate::combo::to_json(&state, &catalog),
+    )
+}
+
+#[test]
+fn creates_changes_and_deletes_a_combo() {
+    let mut keyboard = Keyboard::new();
+    let add = ["add", "3", "positions=12,1", "binding=key:LSHFT+N2"];
+    assert_eq!(
+        combo(&mut keyboard, &["set", "3", "enabled=false"]),
+        Err(Kind::Failed)
+    );
+    combo(&mut keyboard, &add).unwrap();
+    assert_eq!(combo(&mut keyboard, &add), Err(Kind::Failed));
+    let (text, json) = printed_combo(&mut keyboard, 3);
+    assert_eq!(
+        text,
+        "name=\npositions=1,12\nbinding=key:LSHFT+N2\nlayers=all\nenabled=true\n\
+         timeout_ms=0\nrequire_prior_idle_ms=0\nslow_release=default\n"
+    );
+    assert_eq!(json["settings"]["layers"], serde_json::Value::Null);
+    assert_eq!(json["settings"]["slow_release"], serde_json::Value::Null);
+
+    let set = [
+        "set",
+        "3",
+        "name=二",
+        "layers=31,1",
+        "enabled=false",
+        "slow_release=false",
+        "timeout_ms=80",
+        // Combos may use the behaviors that cannot be nested.
+        "binding=Runtime Tap Dance:2",
+    ];
+    combo(&mut keyboard, &set).unwrap();
+    assert_eq!(keyboard.applied, 2);
+    let (text, json) = printed_combo(&mut keyboard, 3);
+    assert_eq!(
+        json["settings"],
+        serde_json::json!({
+            "name": "二", "positions": [1, 12], "binding": "Runtime Tap Dance:2", "layers": [1, 31],
+            "enabled": false, "timeout_ms": 80, "require_prior_idle_ms": 0, "slow_release": false,
+        })
+    );
+
+    // The output of get works as arguments of add.
+    let copy = [&["add", "4"], &text.lines().collect::<Vec<_>>()[..]].concat();
+    combo(&mut keyboard, &copy).unwrap();
+    assert_eq!(printed_combo(&mut keyboard, 4).0, text);
+
+    combo(&mut keyboard, &["list"]).unwrap();
+    combo(&mut keyboard, &["delete", "3"]).unwrap();
+    for command in ["get", "delete"] {
+        assert_eq!(combo(&mut keyboard, &[command, "3"]), Err(Kind::Failed));
+    }
+    combo(&mut keyboard, &["get", "4"]).unwrap();
+}
+
+#[test]
+fn sends_the_largest_combo() {
+    let mut keyboard = Keyboard::new();
+    let positions: Vec<_> = (26..42).map(|position| position.to_string()).collect();
+    let positions = format!("positions={}", positions.join(","));
+    let name = format!("name={}", "あ".repeat(21));
+    let args = [
+        "add",
+        "7",
+        &positions,
+        &name,
+        "binding=key:0xffffffff",
+        "layers=0,31",
+        "timeout_ms=65535",
+        "require_prior_idle_ms=65535",
+        "slow_release=true",
+    ];
+    combo(&mut keyboard, &args).unwrap();
+    assert_eq!(keyboard.combos.slots[7].name.len(), 63);
+}
+
+#[test]
+fn refuses_wrong_combo_arguments_before_unlocking() {
+    let mut keyboard = Keyboard::new();
+    keyboard.locked = true;
+    for args in [
+        &["add", "0", "positions=0,1"][..],
+        &["add", "0", "binding=key:A"],
+        &["add", "positions=0,1", "binding=key:A"],
+        &["set", "0", "positions=1"],
+        &["set", "0", "positions=1,1"],
+        &["set", "0", "positions=1,65536"],
+        &["set", "0", "layers=32"],
+        &["set", "0", "layers="],
+        &["set", "0", "timeout_ms=65536"],
+        &["set", "0", "slow_release=none"],
+        &["set", "0", "enabled=yes"],
+        &["set", "0", "enabled=true", "enabled=true"],
+        &["set", "0", "color=red"],
+        &[
+            "set",
+            "0",
+            "name=1234567890123456789012345678901234567890123456789012345678901234",
+        ],
+        &["defaults", "set", "timeout_ms=0"],
+        &["defaults", "set", "enabled=true"],
+    ] {
+        assert_eq!(combo(&mut keyboard, args), Err(Kind::Usage), "{args:?}");
+    }
+    for args in [
+        &["list"][..],
+        &["get", "0"],
+        &["set", "0", "enabled=true"],
+        &["delete", "0"],
+        &["defaults", "set", "timeout_ms=60"],
+    ] {
+        assert_eq!(combo(&mut keyboard, args), Err(Kind::Locked), "{args:?}");
+    }
+    combo(&mut keyboard, &["defaults", "get"]).unwrap();
+
+    keyboard.locked = false;
+    for args in [
+        &["get", "8"][..],
+        &["add", "0", "positions=0,1", "binding=Nope"],
+        &["add", "0", "positions=0,42", "binding=key:A"],
+    ] {
+        assert_eq!(combo(&mut keyboard, args), Err(Kind::Usage), "{args:?}");
+    }
+    assert_eq!(keyboard.applied, 0);
+}
+
+#[test]
+fn discards_unsaved_combos_only_when_told_to() {
+    let mut keyboard = Keyboard::new();
+    for slot in ["0", "1"] {
+        combo(
+            &mut keyboard,
+            &["add", slot, "positions=0,1", "binding=key:A"],
+        )
+        .unwrap();
+    }
+    keyboard.combos.stage(0, "Staged");
+    // Another combo's unsaved changes do not matter.
+    combo(&mut keyboard, &["set", "1", "enabled=false"]).unwrap();
+    let args = ["set", "0", "timeout_ms=70"];
+    assert_eq!(combo(&mut keyboard, &args), Err(Kind::Conflict));
+    let refused = ["set", "0", "--discard-unsaved", "binding=Nope"];
+    assert_eq!(combo(&mut keyboard, &refused), Err(Kind::Usage));
+    assert_eq!(keyboard.combos.slots[0].name, "Staged");
+    combo(&mut keyboard, &[&args[..], &["--discard-unsaved"]].concat()).unwrap();
+    assert_eq!(keyboard.combos.slots[0].name, "");
+    assert_eq!(keyboard.combos.slots[0].timeout_ms, 70);
+}
+
+#[test]
+fn checks_the_combo_when_the_response_is_lost() {
+    for args in [
+        &["set", "0", "name=B", "positions=5,4", "layers=2"][..],
+        &["delete", "0"],
+        &["defaults", "set", "timeout_ms=60", "slow_release=true"],
+    ] {
+        let mut keyboard = Keyboard::new();
+        combo(
+            &mut keyboard,
+            &["add", "0", "positions=0,1", "binding=key:A"],
+        )
+        .unwrap();
+        keyboard.lost = Lost::Request;
+        assert_eq!(combo(&mut keyboard, args), Err(Kind::Failed), "{args:?}");
+        keyboard.lost = Lost::Response;
+        assert_eq!(combo(&mut keyboard, args), Ok(()), "{args:?}");
+        assert_eq!(keyboard.applied, 2, "the request is not repeated");
+    }
+}
+
+#[test]
+fn handles_combos_that_cannot_run_and_older_firmware() {
+    let mut keyboard = Keyboard::new();
+    combo(
+        &mut keyboard,
+        &["add", "0", "positions=0,1", "binding=key:A"],
+    )
+    .unwrap();
+    keyboard.combos.slots[0].behavior = Some(Default::default());
+    let (text, json) = printed_combo(&mut keyboard, 0);
+    assert!(!text.contains("binding="), "{text}");
+    assert_eq!(json["settings"]["binding"], serde_json::Value::Null);
+    combo(&mut keyboard, &["list"]).unwrap();
+    combo(&mut keyboard, &["set", "0", "binding=key:B"]).unwrap();
+
+    keyboard.combos.defaults.api_version = 0;
+    for args in [
+        &["list"][..],
+        &["get", "0"],
+        &["delete", "0"],
+        &["defaults", "get"],
+        &["defaults", "set", "timeout_ms=60"],
+    ] {
+        assert_eq!(combo(&mut keyboard, args), Err(Kind::Failed), "{args:?}");
+    }
+    assert_eq!(keyboard.applied, 2);
 }

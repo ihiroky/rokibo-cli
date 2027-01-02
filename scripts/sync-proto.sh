@@ -30,6 +30,8 @@ sensor=zmk-driver-pmw3610-with-custom-studio-rpc
 sensor_rev=$(pinned "$sensor")
 touchpad=zmk-module-virtual-touchpad
 touchpad_rev=$(pinned "$touchpad")
+combo=zmk-feature-runtime-combo
+combo_rev=$(pinned "$combo")
 config_rev=$(git -C "$config" rev-parse HEAD)
 zmk_rev=$(git -C "$workspace/zmk" rev-parse HEAD)
 messages=modules/msgs/zmk-studio-messages
@@ -46,6 +48,8 @@ copy "$behaviors" "$behaviors_rev" proto/ihiroky/runtime_behaviors/runtime_behav
 copy "$behaviors" "$behaviors_rev" LICENSE ihiroky/LICENSE
 copy "$touchpad" "$touchpad_rev" proto/ihiroky/virtual_touchpad/virtual_touchpad.proto ihiroky/virtual_touchpad.proto
 copy "$sensor" "$sensor_rev" proto/cormoran/pmw3610/pmw3610.proto cormoran/pmw3610.proto
+copy "$combo" "$combo_rev" proto/cormoran/runtime_combo/runtime_combo.proto cormoran/runtime_combo.proto
+# Both cormoran modules have the same license text.
 copy "$sensor" "$sensor_rev" LICENSE cormoran/LICENSE
 
 # The names of the keys that ZMK does not call deprecated, as "<name> <usage>" in the order of its keys.h.
@@ -69,5 +73,6 @@ Copied by \`scripts/sync-proto.sh\`. Do not edit.
 - \`rokibo/display.proto\`: https://github.com/ihiroky/zmk-config-rokibo_rev2 $config_rev
 - \`ihiroky/runtime_behaviors.proto\`: https://github.com/ihiroky/$behaviors $behaviors_rev
 - \`ihiroky/virtual_touchpad.proto\`: https://github.com/ihiroky/$touchpad $touchpad_rev
-- \`cormoran\`: https://github.com/ihiroky/$sensor $sensor_rev
+- \`cormoran/pmw3610.proto\`: https://github.com/ihiroky/$sensor $sensor_rev
+- \`cormoran/runtime_combo.proto\`: https://github.com/ihiroky/$combo $combo_rev
 EOF

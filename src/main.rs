@@ -1,4 +1,5 @@
 mod behavior;
+mod combo;
 mod error;
 mod keys;
 mod local;
@@ -36,7 +37,8 @@ const PRODUCT: &str = "rokibo";
   rokibo display set auto_off_seconds=30
   rokibo touchpad set scroll_scale_percent=300
   rokibo behavior list
-  rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS"
+  rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS
+  rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC"
 )]
 struct Cli {
     /// シリアルポート。省略すると接続中の Rokibo を探します
@@ -73,6 +75,9 @@ enum Command {
     /// キー動作（Hold-Tap、Tap Dance、Mod-Morph）を参照・変更します。ロックの解除が必要です
     #[command(subcommand)]
     Behavior(BehaviorCommand),
+    /// コンボ（複数のキーの同時押し）を参照・変更します。ロックの解除が必要です
+    #[command(subcommand)]
+    Combo(ComboCommand),
 }
 
 #[derive(Args)]
@@ -218,6 +223,97 @@ Hold-Tap:
   key:ESC、key:LSHFT+N2        キー入力。ZMK のキー名で指定します
   \"Momentary Layer:1\"        動作名と引数。引数は : で区切ります";
 
+const COMBO_HELP: &str = "\
+SLOT はコンボの番号で、0から始まります。combo list で確認できます。Studio で名前のないコンボに付く番号より1小さい値です。
+
+設定:
+  name                   表示名
+  positions              同時に押すキーの位置。0,1 のように2〜16個。左上のキーが0で、Studio の表示より1小さい値です
+  binding                発動時の動作。key:ESC、\"Momentary Layer:1\"、\"Runtime Tap Dance:0\" など
+  layers                 発動するレイヤーの番号。1,2 または all
+  enabled                true または false
+  timeout_ms             最初のキーから全部押すまでの制限時間。0で共通設定に従う
+  require_prior_idle_ms  直前の入力からこの時間内は発動しない。0で共通設定に従う
+  slow_release           最後のキーを離すまで動作を続ける。true、false または default（共通設定に従う）
+add では positions と binding が必要です。時間の単位はミリ秒です。";
+
+const COMBO_DEFAULTS_HELP: &str = "\
+設定:
+  timeout_ms             最初のキーから全部押すまでの制限時間。1〜65535
+  slow_release           最後のキーを離すまで動作を続ける。true または false
+  require_prior_idle_ms  直前の入力からこの時間内は発動しない。0〜65535、0で無効
+時間の単位はミリ秒です。";
+
+#[derive(Subcommand)]
+enum ComboCommand {
+    /// 登録済みのコンボを一覧にします
+    List {
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// 1件の設定を KEY=VALUE の形で表示します
+    Get {
+        #[arg(value_name = "SLOT")]
+        slot: u32,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// 空いている番号にコンボを作ります
+    #[command(after_help = COMBO_HELP)]
+    Add(ComboArgs),
+    /// 1件の設定を変更して保存します。失敗したら、何も変更しません
+    #[command(after_help = COMBO_HELP)]
+    Set(ComboArgs),
+    /// コンボを削除します。止めるだけなら set で enabled=false にします
+    Delete {
+        #[arg(value_name = "SLOT")]
+        slot: u32,
+        #[command(flatten)]
+        unlock: Unlock,
+        #[command(flatten)]
+        discard: DiscardCombos,
+    },
+    /// 共通設定を参照・変更します。参照はロック中でも使えます
+    #[command(subcommand)]
+    Defaults(ComboDefaultsCommand),
+}
+
+#[derive(Subcommand)]
+enum ComboDefaultsCommand {
+    /// 設定を KEY=VALUE の形で表示します
+    Get,
+    /// 設定を変更して保存します。失敗したら、何も変更しません
+    #[command(after_help = COMBO_DEFAULTS_HELP)]
+    Set {
+        #[arg(value_name = "KEY=VALUE", required = true)]
+        assignments: Vec<behavior::Assignment>,
+        #[command(flatten)]
+        unlock: Unlock,
+        #[command(flatten)]
+        discard: DiscardCombos,
+    },
+}
+
+#[derive(Args)]
+struct DiscardCombos {
+    /// 対象に保存していない変更が残っていたら、破棄してから変更します。
+    /// ほかのアプリで変えた、すべてのコンボと共通設定の未保存の変更が対象です
+    #[arg(long)]
+    discard_unsaved: bool,
+}
+
+#[derive(Args)]
+struct ComboArgs {
+    #[arg(value_name = "SLOT")]
+    slot: u32,
+    #[arg(value_name = "KEY=VALUE", required = true)]
+    assignments: Vec<behavior::Assignment>,
+    #[command(flatten)]
+    unlock: Unlock,
+    #[command(flatten)]
+    discard: DiscardCombos,
+}
+
 #[derive(Subcommand)]
 enum BehaviorCommand {
     /// Hold-Tap と、定義済みの Tap Dance、Mod-Morph を一覧にします
@@ -316,6 +412,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Touchpad(TouchpadCommand::Get { keys }) => local_get(&mut session, keys, cli.json),
         Command::Touchpad(TouchpadCommand::Set(args)) => local_set(&mut session, args, cli.json),
         Command::Behavior(command) => behavior(&mut session, command, cli.json),
+        Command::Combo(command) => combo(&mut session, command, cli.json),
     }
 }
 
@@ -371,6 +468,11 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
     } else {
         None
     };
+    let combos_api = if session.has(combo::SUBSYSTEM) {
+        Some(combo::defaults(session)?.api_version)
+    } else {
+        None
+    };
     let display_api = local_api::<proto::display::Settings, P>(session)?;
     let touchpad_api = local_api::<proto::virtual_touchpad::Settings, P>(session)?;
     if json {
@@ -380,6 +482,7 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
             "locked": locked,
             "trackball_api_version": api,
             "behaviors_api_version": behaviors_api,
+            "combos_api_version": combos_api,
             "display_api_version": display_api,
             "touchpad_api_version": touchpad_api,
             "subsystems": session.subsystems(),
@@ -407,6 +510,7 @@ fn info<P: Port>(session: &mut Session<P>, path: &str, json: bool) -> Result<()>
         Some(0) => "ファームウェアの更新が必要".to_owned(),
         api => support(api),
     };
+    println!("コンボ: {}", local_support(combos_api));
     println!("ディスプレイ: {}", local_support(display_api));
     println!("タッチパッド: {}", local_support(touchpad_api));
     println!("サブシステム: {}", session.subsystems().join(", "));
@@ -581,6 +685,99 @@ fn behavior<P: Port>(
     let entry = behavior::change(session, &catalog, target, &change, discard.discard_unsaved)?;
     print_behavior(&entry, &catalog, json);
     Ok(())
+}
+
+fn combo<P: Port>(session: &mut Session<P>, command: &ComboCommand, json: bool) -> Result<()> {
+    use combo::Change;
+    let (slot, change, unlock, discard) = match command {
+        ComboCommand::List { unlock } => {
+            require_unlock(session, unlock)?;
+            let catalog = behavior::Catalog::read(session)?;
+            let combos = combo::all(session)?;
+            if json {
+                let list = combos.iter().map(|it| combo::to_json(it, &catalog));
+                print_json(&list.collect());
+            } else {
+                print!("{}", combo::list_text(&combos, &catalog));
+            }
+            return Ok(());
+        }
+        ComboCommand::Get { slot, unlock } => {
+            require_unlock(session, unlock)?;
+            let catalog = behavior::Catalog::read(session)?;
+            let state = combo::get(session, *slot)?;
+            print_combo(&state, &catalog, json);
+            return Ok(());
+        }
+        ComboCommand::Defaults(ComboDefaultsCommand::Get) => {
+            let settings = combo::defaults(session)?;
+            combo::require_api(&settings)?;
+            print_combo_defaults(&settings, json);
+            return Ok(());
+        }
+        ComboCommand::Defaults(ComboDefaultsCommand::Set {
+            assignments,
+            unlock,
+            discard,
+        }) => {
+            combo::check_defaults(assignments)?;
+            require_unlock(session, unlock)?;
+            let settings = combo::set_defaults(session, assignments, discard.discard_unsaved)?;
+            print_combo_defaults(&settings, json);
+            return Ok(());
+        }
+        ComboCommand::Add(args) => {
+            combo::check(&args.assignments, true)?;
+            let change = Change::Add(&args.assignments);
+            (args.slot, change, &args.unlock, &args.discard)
+        }
+        ComboCommand::Set(args) => {
+            combo::check(&args.assignments, false)?;
+            let change = Change::Set(&args.assignments);
+            (args.slot, change, &args.unlock, &args.discard)
+        }
+        ComboCommand::Delete {
+            slot,
+            unlock,
+            discard,
+        } => (*slot, Change::Delete, unlock, discard),
+    };
+    require_unlock(session, unlock)?;
+    let catalog = behavior::Catalog::read(session)?;
+    let state = combo::change(session, &catalog, slot, &change, discard.discard_unsaved)?;
+    if matches!(change, Change::Delete) {
+        if json {
+            print_json(&combo::to_json(&state, &catalog));
+        }
+        return Ok(());
+    }
+    print_combo(&state, &catalog, json);
+    Ok(())
+}
+
+fn print_combo(state: &proto::runtime_combo::Combo, catalog: &behavior::Catalog, json: bool) {
+    if json {
+        print_json(&combo::to_json(state, catalog));
+    } else {
+        print!("{}", combo::to_text(state, catalog));
+    }
+    if state.unsaved {
+        eprintln!("注意: 保存していない変更を含みます。");
+    }
+    if let Some(problem) = combo::problem(state) {
+        eprintln!("注意: {problem}");
+    }
+}
+
+fn print_combo_defaults(settings: &proto::runtime_combo::GlobalSettings, json: bool) {
+    if json {
+        print_json(&combo::defaults_json(settings));
+    } else {
+        print!("{}", combo::defaults_text(settings));
+    }
+    if settings.unsaved {
+        eprintln!("注意: 保存していない変更を含みます。");
+    }
 }
 
 fn print_behavior(entry: &behavior::Entry, catalog: &behavior::Catalog, json: bool) {
