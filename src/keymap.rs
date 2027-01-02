@@ -62,7 +62,7 @@ pub fn unsaved<P: Port>(session: &mut Session<P>) -> Result<bool> {
 }
 
 /// Goes back to the stored keymap. A layer name that was never stored keeps its current value.
-fn discard<P: Port>(session: &mut Session<P>) -> Result<()> {
+pub fn discard<P: Port>(session: &mut Session<P>) -> Result<()> {
     match session.keymap(RequestType::DiscardChanges(true))? {
         ResponseType::DiscardChanges(true) => Ok(()),
         _ => Err(unexpected()),
@@ -71,7 +71,10 @@ fn discard<P: Port>(session: &mut Session<P>) -> Result<()> {
 
 fn save<P: Port>(session: &mut Session<P>) -> Result<()> {
     use pb::{SaveChangesErrorCode as Code, save_changes_response::Result as Saved};
-    match session.keymap(RequestType::SaveChanges(true))? {
+    let timeout = std::mem::replace(&mut session.timeout, session.save_timeout);
+    let response = session.keymap(RequestType::SaveChanges(true));
+    session.timeout = timeout;
+    match response? {
         ResponseType::SaveChanges(response) => match response.result {
             Some(Saved::Ok(true)) => Ok(()),
             Some(Saved::Err(code)) if code == Code::SaveChangesErrNoSpace as i32 => Err(
@@ -139,7 +142,8 @@ fn clear_unsaved<P: Port>(session: &mut Session<P>, discard_unsaved: bool) -> Re
     Ok(true)
 }
 
-struct Change {
+/// A key to change, from `plan`.
+pub struct Change {
     position: u32,
     before: pb::BehaviorBinding,
     after: pb::BehaviorBinding,
@@ -155,49 +159,94 @@ pub fn set<P: Port>(
 ) -> Result<pb::Layer> {
     let mut before = layer(&read(session)?, id)?.clone();
     // Report mistakes before discarding anything.
-    let mut wanted = Vec::new();
+    let mut changes = plan(catalog, &before, assignments)?;
+    if clear_unsaved(session, discard_unsaved)? {
+        before = layer(&read(session)?, id)?.clone();
+        changes = plan(catalog, &before, assignments)?;
+    }
+    if changes.is_empty() {
+        return Ok(before);
+    }
+    store(session, catalog, id, &changes)
+}
+
+/// Checks the assignments and returns the keys that differ.
+pub fn plan(
+    catalog: &Catalog,
+    layer: &pb::Layer,
+    assignments: &[Assignment],
+) -> Result<Vec<Change>> {
+    let mut changes = Vec::new();
     for (position, text) in assignments {
-        binding(&before, *position)?;
+        let before = binding(layer, *position)?;
+        // The keyboard may not accept its own binding from a client.
+        if format_binding(&before, catalog) == *text {
+            continue;
+        }
         let parsed = catalog
             .parse_any_binding(text)
             .map_err(|error| Error::usage(format!("位置 {position}: {error}")))?;
-        wanted.push((
-            *position,
-            pb::BehaviorBinding {
-                behavior_id: parsed.behavior_id as i32,
-                param1: parsed.param1,
-                param2: parsed.param2,
-            },
-        ));
-    }
-    if clear_unsaved(session, discard_unsaved)? {
-        before = layer(&read(session)?, id)?.clone();
-    }
-    let mut changes = Vec::new();
-    for (position, after) in wanted {
-        let before = binding(&before, position)?;
+        let after = pb::BehaviorBinding {
+            behavior_id: parsed.behavior_id as i32,
+            param1: parsed.param1,
+            param2: parsed.param2,
+        };
         if before != after {
             changes.push(Change {
-                position,
+                position: *position,
                 before,
                 after,
             });
         }
     }
-    if changes.is_empty() {
-        return Ok(before);
-    }
+    Ok(changes)
+}
 
-    for change in &changes {
+/// The layer after `store`.
+pub fn planned(layer: &pb::Layer, changes: &[Change]) -> pb::Layer {
+    let mut after = layer.clone();
+    for change in changes {
+        after.bindings[change.position as usize] = change.after;
+    }
+    after
+}
+
+/// Refuses to go on if another client has changed the keys, or left changes unsaved.
+pub fn check_unchanged<P: Port>(
+    session: &mut Session<P>,
+    id: u32,
+    changes: &[Change],
+) -> Result<()> {
+    clear_unsaved(session, false)?;
+    let keymap = read(session)?;
+    let now = layer(&keymap, id)?;
+    if changes
+        .iter()
+        .all(|change| has(now, change.position, change.before))
+    {
+        Ok(())
+    } else {
+        Err(device_error(ErrorCode::Conflict.into(), ""))
+    }
+}
+
+/// Stores the keys one by one. There have to be no unsaved changes.
+pub fn store<P: Port>(
+    session: &mut Session<P>,
+    catalog: &Catalog,
+    id: u32,
+    changes: &[Change],
+) -> Result<pb::Layer> {
+    for change in changes {
         if let Err(error) = set_binding(session, id, change) {
-            return revert(session, catalog, id, &changes, error);
+            return revert(session, catalog, id, changes, error);
         }
     }
     if let Err(error) = save(session) {
         // If only the response got lost, nothing is unsaved any more. The bindings alone do not
         // tell, as the device returns them before they are stored, too.
         if error.kind != Kind::Timeout || unsaved(session).map_err(|_| unknown(&error))? {
-            return revert(session, catalog, id, &changes, error);
+            return revert(session, catalog, id, changes, error);
         }
     }
     let failed = |error: Error| unknown(&error);
@@ -317,6 +366,16 @@ pub fn rename<P: Port>(
     check_name(name)?;
     let mut keymap = read(session)?;
     layer(&keymap, id)?;
+    check_name_length(&keymap, name)?;
+    if clear_unsaved(session, discard_unsaved)? {
+        keymap = read(session)?;
+    }
+    // Store even the current name: it may be another client's unsaved change, which ZMK does not
+    // report.
+    store_name(session, layer(&keymap, id)?, name)
+}
+
+pub fn check_name_length(keymap: &pb::Keymap, name: &str) -> Result<()> {
     // The device counts the terminating zero.
     let limit = (keymap.max_layer_name_length as usize).saturating_sub(1);
     if name.len() > limit {
@@ -325,25 +384,37 @@ pub fn rename<P: Port>(
             limit / 3
         )));
     }
-    if clear_unsaved(session, discard_unsaved)? {
-        keymap = read(session)?;
-    }
-    let before = layer(&keymap, id)?.clone();
+    Ok(())
+}
 
-    // Store even the current name: it may be another client's unsaved change, which ZMK does not
-    // report.
-    if let Err(error) = set_name(session, id, name) {
-        return Err(revert_name(session, &before, error));
+/// Refuses to go on if another client has changed the name, or left changes unsaved.
+pub fn check_name_unchanged<P: Port>(session: &mut Session<P>, before: &pb::Layer) -> Result<()> {
+    clear_unsaved(session, false)?;
+    if layer(&read(session)?, before.id)?.name == before.name {
+        Ok(())
+    } else {
+        Err(device_error(ErrorCode::Conflict.into(), ""))
+    }
+}
+
+/// Stores a name that `check_name_length` accepts. There have to be no unsaved changes.
+pub fn store_name<P: Port>(
+    session: &mut Session<P>,
+    before: &pb::Layer,
+    name: &str,
+) -> Result<pb::Layer> {
+    if let Err(error) = set_name(session, before.id, name) {
+        return Err(revert_name(session, before, error));
     }
     match save(session) {
         Ok(()) => {}
         // Nothing tells whether the name was stored.
         Err(error) if error.kind == Kind::Timeout => return Err(unknown(&error)),
-        Err(error) => return Err(revert_name(session, &before, error)),
+        Err(error) => return Err(revert_name(session, before, error)),
     }
     Ok(pb::Layer {
         name: name.to_owned(),
-        ..before
+        ..before.clone()
     })
 }
 
@@ -401,6 +472,15 @@ pub fn to_text(keys: &[(u32, pb::BehaviorBinding)], catalog: &Catalog) -> String
     keys.iter()
         .map(|(position, binding)| format_key(*position, binding, catalog) + "\n")
         .collect()
+}
+
+/// The name and all keys. Leaves out a missing name, which cannot be stored.
+pub fn layer_settings_text(layer: &pb::Layer, catalog: &Catalog) -> Result<String> {
+    let name = match layer.name.as_str() {
+        "" => String::new(),
+        name => format!("name={name}\n"),
+    };
+    Ok(name + &to_text(&select(layer, &[])?, catalog))
 }
 
 pub fn to_json(layer: &pb::Layer, keys: &[(u32, pb::BehaviorBinding)], catalog: &Catalog) -> Json {

@@ -1,5 +1,6 @@
 //! Macros of the `cormoran__runtime_macro` subsystem.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use prost::Message;
@@ -237,7 +238,7 @@ fn settings<P: Port>(
     }
 }
 
-fn discard<P: Port>(session: &mut Session<P>) -> Result<()> {
+pub fn discard<P: Port>(session: &mut Session<P>) -> Result<()> {
     request(
         session,
         RequestType::DiscardMacros(pb::DiscardMacrosRequest {}),
@@ -279,7 +280,8 @@ fn read<P: Port>(session: &mut Session<P>, slot: u32) -> Result<pb::MacroDetail>
     detail(session, RequestType::GetMacro(pb::GetMacroRequest { slot }))
 }
 
-fn find<P: Port>(session: &mut Session<P>, slot: u32) -> Result<pb::MacroDetail> {
+/// Also returns an unused slot, but not one that does not exist.
+pub fn find<P: Port>(session: &mut Session<P>, slot: u32) -> Result<pb::MacroDetail> {
     let settings = defaults(session)?;
     require_api(&settings)?;
     if slot >= settings.max_entries {
@@ -306,7 +308,7 @@ pub fn get<P: Port>(session: &mut Session<P>, slot: u32) -> Result<pb::MacroDeta
 }
 
 /// The requests that store a macro.
-struct Plan {
+pub struct Plan {
     apply: pb::ApplyMacroRequest,
     /// Replaces the steps, if any.
     steps: Vec<pb::MacroStep>,
@@ -331,7 +333,15 @@ pub fn change<P: Port>(
     if !before.unsaved {
         check_room(session, &before, &plan)?;
     }
+    store(session, &before, &plan)
+}
 
+/// Stores what `plan` returned for `before`, or nothing.
+pub fn store<P: Port>(
+    session: &mut Session<P>,
+    before: &pb::MacroDetail,
+    plan: &Plan,
+) -> Result<pb::MacroDetail> {
     stage(session, &plan.steps).map_err(|error| match error.kind {
         Kind::Timeout => Error::failed(format!("{error} 設定は変わっていません。")),
         _ => error,
@@ -342,8 +352,8 @@ pub fn change<P: Port>(
     };
     // The device may have stored the macro and only the response got lost.
     let unknown = || unknown(&error, "macro list");
-    let actual = read(session, slot).map_err(|_| unknown())?;
-    if !actual.unsaved && is_stored(&plan, &actual) {
+    let actual = read(session, before.slot).map_err(|_| unknown())?;
+    if !actual.unsaved && is_stored(plan, &actual) {
         Ok(actual)
     } else if actual.revision == before.revision {
         Err(Error::failed(format!("{error} 設定は変わっていません。")))
@@ -359,7 +369,7 @@ fn unknown(error: &Error, command: &str) -> Error {
     )
 }
 
-fn plan(catalog: &Catalog, before: &pb::MacroDetail, change: &Change) -> Result<Plan> {
+pub fn plan(catalog: &Catalog, before: &pb::MacroDetail, change: &Change) -> Result<Plan> {
     let slot = before.slot;
     let unused = before.name.is_empty();
     let mut apply = pb::ApplyMacroRequest {
@@ -431,6 +441,118 @@ fn stored_size(steps: &[pb::MacroStep]) -> usize {
             }
         })
         .sum::<usize>()
+}
+
+impl Plan {
+    /// The macro after `store`.
+    pub fn planned(&self, before: &pb::MacroDetail) -> pb::MacroDetail {
+        let mut after = before.clone();
+        if self.apply.remove {
+            after.name.clear();
+            after.steps.clear();
+            after.encoded_size = 0;
+        }
+        if let Some(name) = &self.apply.name {
+            after.name = name.clone();
+        }
+        if self.apply.staged_step_count.is_some() {
+            after.steps = self.steps.clone();
+            after.encoded_size = stored_size(&self.steps) as u32;
+        }
+        after
+    }
+}
+
+/// A macro before and after a change.
+pub struct Planned {
+    pub before: pb::MacroDetail,
+    pub plan: Plan,
+}
+
+/// The memory that a macro takes.
+fn room(detail: &pb::MacroDetail) -> i64 {
+    match detail.name.len() {
+        0 => 0,
+        length => (length + detail.encoded_size as usize + OVERHEAD_BYTES) as i64,
+    }
+}
+
+/// Finds an order in which the keyboard accepts each of the changes, as it checks the names and
+/// the memory every time. Names the slot to blame if there is none.
+pub fn order(
+    settings: &pb::MacroGlobalSettings,
+    list: &pb::ListMacrosResponse,
+    mut changes: Vec<Planned>,
+) -> std::result::Result<Vec<Planned>, (u32, String)> {
+    let mut names: BTreeMap<u32, String> = list
+        .macros
+        .iter()
+        .map(|it| (it.slot, it.name.clone()))
+        .collect();
+    let mut wanted = names.clone();
+    let total = i64::from(settings.pool_bytes_total);
+    let mut used = i64::from(settings.pool_bytes_used);
+    let mut needed = used;
+    let grows = |it: &Planned| room(&it.plan.planned(&it.before)) - room(&it.before);
+    for change in &changes {
+        let slot = change.before.slot;
+        let after = change.plan.planned(&change.before);
+        if after.encoded_size > list.max_macro_bytes {
+            return Err((
+                slot,
+                format!(
+                    "手順が長すぎます（{}バイト）。1件のマクロは{}バイトまでです。",
+                    after.encoded_size, list.max_macro_bytes
+                ),
+            ));
+        }
+        needed += grows(change);
+        wanted.insert(slot, after.name);
+    }
+    for change in &changes {
+        let slot = change.before.slot;
+        let name = &wanted[&slot];
+        let other = wanted
+            .iter()
+            .find(|(other, it)| **other != slot && !name.is_empty() && *it == name);
+        if let Some((other, _)) = other {
+            return Err((
+                slot,
+                format!("{name} という名前はマクロ {other} と重複しています。"),
+            ));
+        }
+    }
+    changes.sort_by_key(grows);
+    if let Some(last) = changes.last().filter(|_| needed > total) {
+        return Err((
+            last.before.slot,
+            format!("マクロ全体の容量が足りません（必要 {needed}バイト、上限 {total}バイト）。"),
+        ));
+    }
+
+    let mut ordered = Vec::new();
+    while !changes.is_empty() {
+        let next = changes.iter().position(|it| {
+            let slot = it.before.slot;
+            let taken = names
+                .iter()
+                .any(|(other, name)| *other != slot && *name == wanted[&slot]);
+            (wanted[&slot].is_empty() || !taken) && used + grows(it) <= total.max(used)
+        });
+        let Some(next) = next else {
+            return Err((
+                changes[0].before.slot,
+                "マクロの名前を入れ替える変更は、1回では保存できません。別の名前に変えてから、もう一度変えてください。"
+                    .to_owned(),
+            ));
+        };
+        let change = changes.remove(next);
+        let slot = change.before.slot;
+        used += grows(&change);
+        names.insert(slot, wanted[&slot].clone());
+        ordered.push(change);
+    }
+    Ok(ordered)
 }
 
 /// Explains the refusals that the keyboard reports without a reason.
@@ -550,6 +672,15 @@ pub fn set_defaults<P: Port>(
         discard(session)?;
         before = defaults(session)?;
     }
+    store_defaults(session, &before, tap_ms)
+}
+
+/// Stores the value if the settings are still `before`.
+pub fn store_defaults<P: Port>(
+    session: &mut Session<P>,
+    before: &pb::MacroGlobalSettings,
+    tap_ms: u32,
+) -> Result<pb::MacroGlobalSettings> {
     let apply = pb::ApplyMacroGlobalSettingsRequest {
         expected_revision: Some(before.revision),
         tap_ms: Some(tap_ms),
@@ -567,6 +698,10 @@ pub fn set_defaults<P: Port>(
     } else {
         Err(unknown())
     }
+}
+
+pub fn defaults_text(settings: &pb::MacroGlobalSettings) -> String {
+    format!("tap_ms={}\n", settings.tap_ms)
 }
 
 fn format_step(step: &Step, catalog: &Catalog) -> String {

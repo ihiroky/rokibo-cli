@@ -15,6 +15,7 @@ pub enum Request<S> {
     Discard,
 }
 
+#[derive(Clone)]
 pub struct State<S> {
     pub api_version: u32,
     pub values: S,
@@ -210,7 +211,34 @@ pub fn get<S: Settings, P: Port>(session: &mut Session<P>) -> Result<State<S>> {
     })
 }
 
-fn apply<S: Settings, P: Port>(
+/// The values that `assignments` change, for `apply`.
+pub fn values_of<S: Settings>(assignments: &[Assignment<S>]) -> S {
+    let mut values = S::default();
+    for assignment in assignments {
+        values.assign(assignment.key.name, assignment.value);
+    }
+    values
+}
+
+/// The state after `apply`.
+pub fn planned<S: Settings>(before: &State<S>, values: &S) -> State<S> {
+    let mut after = before.clone();
+    for key in Key::<S>::all() {
+        if let Some(value) = values.value(key.name) {
+            after.values.assign(key.name, value);
+        }
+    }
+    after
+}
+
+pub fn discard<S: Settings, P: Port>(session: &mut Session<P>) -> Result<State<S>> {
+    let state = S::request(session, Request::Discard)?;
+    eprintln!("保存していない変更を破棄しました。");
+    Ok(state)
+}
+
+/// Stores all the values if the settings are still `before`, or none of them.
+pub fn apply<S: Settings, P: Port>(
     session: &mut Session<P>,
     before: &State<S>,
     values: &S,
@@ -259,16 +287,12 @@ pub fn set<S: Settings, P: Port>(
     assignments: &[Assignment<S>],
     discard_unsaved: bool,
 ) -> Result<State<S>> {
-    let mut values = S::default();
-    for assignment in assignments {
-        values.assign(assignment.key.name, assignment.value);
-    }
+    let values = values_of(assignments);
     let before = get(session)?;
     match apply(session, &before, &values) {
         // The device has found the values valid, so it is fine to discard now.
         Err(error) if error.kind == Kind::Conflict && before.unsaved && discard_unsaved => {
-            let before = S::request(session, Request::Discard)?;
-            eprintln!("保存していない変更を破棄しました。");
+            let before = discard(session)?;
             apply(session, &before, &values)
         }
         result => result,

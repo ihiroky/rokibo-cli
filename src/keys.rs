@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 const FIRST_MODIFIER: u32 = 0x700e0;
+const KEYBOARD_PAGE: u32 = 0x7_0000;
 
 /// Names and HID usages. Several names may share a usage. Those of symbols such as `EXCL`
 /// include a modifier.
@@ -53,9 +54,18 @@ pub fn number(text: &str) -> Option<u32> {
 }
 
 /// Reads a key such as `A`, `LSHFT+N2` or `0x70004`.
+///
+/// Keymaps may leave out the page of a keyboard key, as in `0x87`. ZMK accepts that when it is
+/// built, but not from a client, so this adds the page.
 pub fn parse(text: &str) -> Result<u32, String> {
     if text.starts_with("0x") {
-        return number(text).ok_or_else(|| format!("{text} は16進数として読めません。"));
+        let value = number(text).ok_or_else(|| format!("{text} は16進数として読めません。"))?;
+        let has_page = value & 0xff_0000 != 0 || value & 0xffff == 0;
+        return Ok(if has_page {
+            value
+        } else {
+            value | KEYBOARD_PAGE
+        });
     }
     let (mods, key) = match text.rsplit_once('+') {
         Some((mods, key)) => (

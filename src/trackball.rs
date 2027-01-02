@@ -298,6 +298,27 @@ pub fn set<P: Port>(
     }
 }
 
+/// The settings after `set`.
+pub fn planned(info: &pb::Info, assignments: &[Assignment]) -> pb::Info {
+    let mut after = *info;
+    let config = after.config.get_or_insert_default();
+    for assignment in assignments {
+        match assignment {
+            Assignment::Sensitivity(ratio) => config.pointer_scale = Some(*ratio),
+            Assignment::ScrollScale(ratio) => config.scroll_scale = Some(*ratio),
+            Assignment::ScrollLayers(mask) => config.scroll_layers = *mask,
+        }
+    }
+    after
+}
+
+/// Lines that can be used as arguments of `set`.
+pub fn to_text(info: &pb::Info, keys: &[Key]) -> String {
+    keys.iter()
+        .filter_map(|key| Some(format!("{}={}\n", key.name(), value(info, *key)?)))
+        .collect()
+}
+
 fn holds(info: &pb::Info, assignment: &Assignment) -> bool {
     let Some(config) = &info.config else {
         return false;

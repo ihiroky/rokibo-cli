@@ -71,6 +71,8 @@ pub struct Session<P: Port> {
     pub timeout: Duration,
     /// Erasing the flash takes longer than other requests: about 25 seconds were measured.
     pub reset_timeout: Duration,
+    /// Storing many keys for the first time takes longer, too.
+    pub save_timeout: Duration,
 }
 
 impl<P: Port> Session<P> {
@@ -83,6 +85,7 @@ impl<P: Port> Session<P> {
             notifications: VecDeque::new(),
             timeout: Duration::from_secs(6),
             reset_timeout: Duration::from_secs(60),
+            save_timeout: Duration::from_secs(60),
         };
         use custom::{request::RequestType, response::ResponseType};
         let list = RequestType::ListCustomSubsystems(custom::ListCustomSubsystemRequest {});
