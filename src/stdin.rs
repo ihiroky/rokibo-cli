@@ -1,6 +1,7 @@
 //! Arguments from the standard input, for any command that takes a list of settings.
 
 use std::io::Read;
+use std::str::FromStr;
 
 use crate::error::{Error, Result};
 
@@ -42,6 +43,23 @@ pub fn expand(args: &mut Vec<String>, single: Option<&[&str]>, mut input: impl R
     }
     args.splice(at..=at, lines);
     Ok(())
+}
+
+/// Refuses a wrong argument while clap can still point at it. `-` is replaced only later.
+pub fn check<T: FromStr<Err = String>>(text: &str) -> std::result::Result<String, String> {
+    if text != "-" {
+        text.parse::<T>()?;
+    }
+    Ok(text.to_owned())
+}
+
+/// Parses the arguments after `expand`.
+pub fn parse<T: FromStr<Err = String>>(settings: &[String]) -> Result<Vec<T>> {
+    let parse = |text: &String| {
+        text.parse()
+            .map_err(|reason| Error::usage(format!("{text}: {reason}")))
+    };
+    settings.iter().map(parse).collect()
 }
 
 #[cfg(test)]

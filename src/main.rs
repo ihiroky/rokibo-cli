@@ -15,6 +15,7 @@ mod stdin;
 mod tests;
 mod trackball;
 
+use std::marker::PhantomData;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -121,7 +122,23 @@ impl Command {
             Command::Macro(MacroCommand::Add(args) | MacroCommand::Set(args)) => {
                 Some((&mut args.settings, Some(&["name"])))
             }
-            Command::Keymap(KeymapCommand::Set { settings, .. }) => Some((settings, None)),
+            Command::Set(SetArgs { settings, .. })
+            | Command::Sensor(SensorCommand::Set { settings, .. })
+            | Command::Display(DisplayCommand::Set(LocalSetArgs { settings, .. }))
+            | Command::Touchpad(TouchpadCommand::Set(LocalSetArgs { settings, .. }))
+            | Command::Keymap(KeymapCommand::Set { settings, .. })
+            | Command::Behavior(
+                BehaviorCommand::Add(BehaviorArgs { settings, .. })
+                | BehaviorCommand::Set(BehaviorArgs { settings, .. }),
+            )
+            | Command::Combo(
+                ComboCommand::Add(ComboArgs { settings, .. })
+                | ComboCommand::Set(ComboArgs { settings, .. })
+                | ComboCommand::Defaults(ComboDefaultsCommand::Set { settings, .. }),
+            )
+            | Command::Macro(MacroCommand::Defaults(MacroDefaultsCommand::Set {
+                settings, ..
+            })) => Some((settings, None)),
             _ => None,
         }
     }
@@ -274,8 +291,8 @@ enum SensorCommand {
     /// 設定を変更して保存します。失敗したら、何も変更しません
     #[command(after_help = SENSOR_HELP)]
     Set {
-        #[arg(value_name = "KEY=VALUE", required = true)]
-        assignments: Vec<sensor::Assignment>,
+        #[arg(value_name = "KEY=VALUE", required = true, value_parser = stdin::check::<sensor::Assignment>)]
+        settings: Vec<String>,
         #[command(flatten)]
         unlock: Unlock,
         /// 保存していない変更が残っていたら、破棄してから変更します。
@@ -287,14 +304,16 @@ enum SensorCommand {
 
 #[derive(Args)]
 struct LocalSetArgs<S: local::Settings> {
-    #[arg(value_name = "KEY=VALUE", required = true)]
-    assignments: Vec<local::Assignment<S>>,
+    #[arg(value_name = "KEY=VALUE", required = true, value_parser = stdin::check::<local::Assignment<S>>)]
+    settings: Vec<String>,
     #[command(flatten)]
     unlock: Unlock,
     /// 保存していない変更が残っていたら、破棄してから変更します。
     /// ほかのアプリで変えた、同じ画面の全設定が対象です
     #[arg(long)]
     discard_unsaved: bool,
+    #[arg(skip)]
+    kind: PhantomData<S>,
 }
 
 #[derive(Subcommand)]
@@ -329,7 +348,13 @@ const DISPLAY_HELP: &str = "\
   logo_ms           起動時にロゴを表示する時間（ミリ秒）。0〜60000。次の起動から反映します
   battery_low       電池残量を黄で表示する下限（%）。1〜100
   battery_good      電池残量を緑で表示する下限（%）。battery_low〜100
-  layout_us         キー表示を US 配列にする。false は JIS 配列。本体の KEY1 でも変わります";
+  layout_us         キー表示を US 配列にする。false は JIS 配列。本体の KEY1 でも変わります
+
+- を書くと、標準入力の各行を、引用符なしでその位置に書いたものとして読みます。同じ設定が引数にもあれば、引数を使います。
+
+例:
+  rokibo display get > display.txt
+  rokibo display set - < display.txt";
 
 const TOUCHPAD_HELP: &str = "\
 感度と向き:
@@ -350,7 +375,13 @@ const TOUCHPAD_HELP: &str = "\
   coast_stop            ボールの揺れを無視する範囲（0.01 mm）。0〜10000
   coast_ms              慣性スクロールを止めるまでの時間。0〜60000、0でパソコンに任せる
   inertia_ms            慣性が続くとみなす時間。0〜60000
-_ms の単位はミリ秒です。変更は次のタッチパッド操作から反映します。";
+_ms の単位はミリ秒です。変更は次のタッチパッド操作から反映します。
+
+- を書くと、標準入力の各行を、引用符なしでその位置に書いたものとして読みます。同じ設定が引数にもあれば、引数を使います。
+
+例:
+  rokibo touchpad get > touchpad.txt
+  rokibo touchpad set - < touchpad.txt";
 
 const SENSOR_HELP: &str = "\
 設定:
@@ -363,7 +394,13 @@ const SENSOR_HELP: &str = "\
   rest2_downshift_ms      REST3 に移るまでの時間。rest2_sample_ms の128〜32640倍
   rest1_sample_ms、rest2_sample_ms、rest3_sample_ms
                           それぞれの確認の間隔。10〜2550、10刻み
-時間の単位はミリ秒です。移るまでの時間は、初期の確認の間隔から計算した範囲にも収める必要があります。";
+時間の単位はミリ秒です。移るまでの時間は、初期の確認の間隔から計算した範囲にも収める必要があります。
+
+- を書くと、標準入力の各行を、引用符なしでその位置に書いたものとして読みます。同じ設定が引数にもあれば、引数を使います。
+
+例:
+  rokibo sensor get > sensor.txt
+  rokibo sensor set - < sensor.txt";
 
 const TARGET_HELP: &str = "\
 対象:
@@ -395,7 +432,13 @@ Hold-Tap:
 
 動作:
   key:ESC、key:LSHFT+N2        キー入力。ZMK のキー名で指定します
-  \"Momentary Layer:1\"        動作名と引数。引数は : で区切ります";
+  \"Momentary Layer:1\"        動作名と引数。引数は : で区切ります
+
+- を書くと、標準入力の各行を、引用符なしでその位置に書いたものとして読みます。同じ設定が引数にもあれば、引数を使います。
+
+例:
+  rokibo behavior set \"Mod-Tap\" tapping_term_ms=180
+  rokibo behavior get tap-dance:0 | rokibo behavior add tap-dance:1 - name=写し";
 
 const COMBO_HELP: &str = "\
 SLOT はコンボの番号で、0から始まります。combo list で確認できます。
@@ -409,14 +452,22 @@ SLOT はコンボの番号で、0から始まります。combo list で確認で
   timeout_ms             最初のキーから全部押すまでの制限時間。0で共通設定に従う
   require_prior_idle_ms  直前の入力からこの時間内は発動しない。0で共通設定に従う
   slow_release           最後のキーを離すまで動作を続ける。true、false または default（共通設定に従う）
-add では positions と binding が必要です。時間の単位はミリ秒です。";
+add では positions と binding が必要です。時間の単位はミリ秒です。
+
+- を書くと、標準入力の各行を、引用符なしでその位置に書いたものとして読みます。同じ設定が引数にもあれば、引数を使います。
+
+例:
+  rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC
+  rokibo combo get 0 | rokibo combo add 1 - positions=2,3";
 
 const COMBO_DEFAULTS_HELP: &str = "\
 設定:
   timeout_ms             最初のキーから全部押すまでの制限時間。1〜65535
   slow_release           最後のキーを離すまで動作を続ける。true または false
   require_prior_idle_ms  直前の入力からこの時間内は発動しない。0〜65535、0で無効
-時間の単位はミリ秒です。";
+時間の単位はミリ秒です。
+
+- を書くと、標準入力の各行を、引用符なしでその位置に書いたものとして読みます。同じ設定が引数にもあれば、引数を使います。";
 
 #[derive(Subcommand)]
 enum ComboCommand {
@@ -459,8 +510,8 @@ enum ComboDefaultsCommand {
     /// 設定を変更して保存します。失敗したら、何も変更しません
     #[command(after_help = COMBO_DEFAULTS_HELP)]
     Set {
-        #[arg(value_name = "KEY=VALUE", required = true)]
-        assignments: Vec<behavior::Assignment>,
+        #[arg(value_name = "KEY=VALUE", required = true, value_parser = stdin::check::<behavior::Assignment>)]
+        settings: Vec<String>,
         #[command(flatten)]
         unlock: Unlock,
         #[command(flatten)]
@@ -480,8 +531,8 @@ struct DiscardCombos {
 struct ComboArgs {
     #[arg(value_name = "SLOT")]
     slot: u32,
-    #[arg(value_name = "KEY=VALUE", required = true)]
-    assignments: Vec<behavior::Assignment>,
+    #[arg(value_name = "KEY=VALUE", required = true, value_parser = stdin::check::<behavior::Assignment>)]
+    settings: Vec<String>,
     #[command(flatten)]
     unlock: Unlock,
     #[command(flatten)]
@@ -515,7 +566,9 @@ text が送るのは US 配列のキーです。パソコンが JIS 配列だと
 
 const MACRO_DEFAULTS_HELP: &str = "\
 設定:
-  tap_ms  tap、text、keys でキーを押しておく時間（ミリ秒）。0〜10000";
+  tap_ms  tap、text、keys でキーを押しておく時間（ミリ秒）。0〜10000
+
+- を書くと、標準入力の各行を、引用符なしでその位置に書いたものとして読みます。同じ設定が引数にもあれば、引数を使います。";
 
 #[derive(Subcommand)]
 enum MacroCommand {
@@ -555,8 +608,8 @@ enum MacroDefaultsCommand {
     /// 設定を変更して保存します。失敗したら、何も変更しません
     #[command(after_help = MACRO_DEFAULTS_HELP)]
     Set {
-        #[arg(value_name = "KEY=VALUE", required = true)]
-        assignments: Vec<behavior::Assignment>,
+        #[arg(value_name = "KEY=VALUE", required = true, value_parser = stdin::check::<behavior::Assignment>)]
+        settings: Vec<String>,
         #[command(flatten)]
         unlock: Unlock,
         #[command(flatten)]
@@ -631,8 +684,8 @@ struct DiscardBehaviors {
 struct BehaviorArgs {
     #[arg(value_name = "TARGET")]
     target: behavior::Target,
-    #[arg(value_name = "KEY=VALUE", required = true)]
-    assignments: Vec<behavior::Assignment>,
+    #[arg(value_name = "KEY=VALUE", required = true, value_parser = stdin::check::<behavior::Assignment>)]
+    settings: Vec<String>,
     #[command(flatten)]
     unlock: Unlock,
     #[command(flatten)]
@@ -644,10 +697,16 @@ struct BehaviorArgs {
 設定:
   trackball.sensitivity    カーソル感度。1.5 や 3/2 のように指定します
   trackball.scroll_scale   スクロール倍率。指定方法は感度と同じです
-  trackball.scroll_layers  ボールでスクロールするレイヤーの番号。5,6 または none")]
+  trackball.scroll_layers  ボールでスクロールするレイヤーの番号。5,6 または none
+
+- を書くと、標準入力の各行を、引用符なしでその位置に書いたものとして読みます。同じ設定が引数にもあれば、引数を使います。
+
+例:
+  rokibo get > trackball.txt
+  rokibo set - < trackball.txt")]
 struct SetArgs {
-    #[arg(value_name = "KEY=VALUE", required = true)]
-    assignments: Vec<Assignment>,
+    #[arg(value_name = "KEY=VALUE", required = true, value_parser = stdin::check::<Assignment>)]
+    settings: Vec<String>,
     #[command(flatten)]
     unlock: Unlock,
     /// 保存していない変更が機器に残っていたら、破棄してから変更します。
@@ -829,16 +888,17 @@ fn get<P: Port>(session: &mut Session<P>, keys: &[Key], json: bool) -> Result<()
 }
 
 fn set<P: Port>(session: &mut Session<P>, args: &SetArgs, json: bool) -> Result<()> {
+    let assignments: Vec<Assignment> = stdin::parse(&args.settings)?;
     // Report mistakes before asking the user to unlock.
-    trackball::check(&trackball::get(session)?, &args.assignments)?;
+    trackball::check(&trackball::get(session)?, &assignments)?;
     wait_unlock(session, &args.unlock)?;
     let mut info = trackball::get(session)?;
     if info.unsaved && args.discard_unsaved {
         info = trackball::discard(session)?;
         eprintln!("保存していない変更を破棄しました。");
     }
-    let info = trackball::set(session, &info, &args.assignments)?;
-    let keys: Vec<_> = args.assignments.iter().map(Assignment::key).collect();
+    let info = trackball::set(session, &info, &assignments)?;
+    let keys: Vec<_> = assignments.iter().map(Assignment::key).collect();
     print_settings(&info, &keys, json);
     Ok(())
 }
@@ -852,14 +912,15 @@ fn sensor<P: Port>(session: &mut Session<P>, command: &SensorCommand, json: bool
             (state, all.unwrap_or_else(|| keys.clone()))
         }
         SensorCommand::Set {
-            assignments,
+            settings,
             unlock,
             discard_unsaved,
         } => {
-            sensor::check(assignments)?;
+            let assignments: Vec<_> = stdin::parse(settings)?;
+            sensor::check(&assignments)?;
             require_unlock(session, unlock)?;
             let sensor = sensor::Sensor::find(session)?;
-            let state = sensor.set(session, assignments, *discard_unsaved)?;
+            let state = sensor.set(session, &assignments, *discard_unsaved)?;
             (
                 state,
                 assignments.iter().map(sensor::Assignment::key).collect(),
@@ -896,10 +957,11 @@ fn local_set<S: local::Settings, P: Port>(
     args: &LocalSetArgs<S>,
     json: bool,
 ) -> Result<()> {
-    local::check(&args.assignments)?;
+    let assignments: Vec<local::Assignment<S>> = stdin::parse(&args.settings)?;
+    local::check(&assignments)?;
     require_unlock(session, &args.unlock)?;
-    let state = local::set(session, &args.assignments, args.discard_unsaved)?;
-    let keys: Vec<_> = args.assignments.iter().map(|a| a.key.clone()).collect();
+    let state = local::set(session, &assignments, args.discard_unsaved)?;
+    let keys: Vec<_> = assignments.iter().map(|a| a.key.clone()).collect();
     print_local(&state, &keys, json);
     Ok(())
 }
@@ -1027,6 +1089,7 @@ fn behavior<P: Port>(
     json: bool,
 ) -> Result<()> {
     use behavior::{Catalog, Change};
+    let assignments: Vec<_>;
     let (target, change, unlock, discard) = match command {
         BehaviorCommand::List { unlock } => {
             require_unlock(session, unlock)?;
@@ -1045,13 +1108,15 @@ fn behavior<P: Port>(
             return Ok(());
         }
         BehaviorCommand::Set(args) => {
-            behavior::check(&args.target, &args.assignments, false)?;
-            let change = Change::Set(&args.assignments);
+            assignments = stdin::parse(&args.settings)?;
+            behavior::check(&args.target, &assignments, false)?;
+            let change = Change::Set(&assignments);
             (&args.target, change, &args.unlock, &args.discard)
         }
         BehaviorCommand::Add(args) => {
-            behavior::check(&args.target, &args.assignments, true)?;
-            let change = Change::Add(&args.assignments);
+            assignments = stdin::parse(&args.settings)?;
+            behavior::check(&args.target, &assignments, true)?;
+            let change = Change::Add(&assignments);
             (&args.target, change, &args.unlock, &args.discard)
         }
         BehaviorCommand::Reset {
@@ -1069,6 +1134,7 @@ fn behavior<P: Port>(
 
 fn combo<P: Port>(session: &mut Session<P>, command: &ComboCommand, json: bool) -> Result<()> {
     use combo::Change;
+    let assignments: Vec<_>;
     let (slot, change, unlock, discard) = match command {
         ComboCommand::List { unlock } => {
             require_unlock(session, unlock)?;
@@ -1096,24 +1162,27 @@ fn combo<P: Port>(session: &mut Session<P>, command: &ComboCommand, json: bool) 
             return Ok(());
         }
         ComboCommand::Defaults(ComboDefaultsCommand::Set {
-            assignments,
+            settings,
             unlock,
             discard,
         }) => {
-            combo::check_defaults(assignments)?;
+            let assignments: Vec<_> = stdin::parse(settings)?;
+            combo::check_defaults(&assignments)?;
             require_unlock(session, unlock)?;
-            let settings = combo::set_defaults(session, assignments, discard.discard_unsaved)?;
+            let settings = combo::set_defaults(session, &assignments, discard.discard_unsaved)?;
             print_combo_defaults(&settings, json);
             return Ok(());
         }
         ComboCommand::Add(args) => {
-            combo::check(&args.assignments, true)?;
-            let change = Change::Add(&args.assignments);
+            assignments = stdin::parse(&args.settings)?;
+            combo::check(&assignments, true)?;
+            let change = Change::Add(&assignments);
             (args.slot, change, &args.unlock, &args.discard)
         }
         ComboCommand::Set(args) => {
-            combo::check(&args.assignments, false)?;
-            let change = Change::Set(&args.assignments);
+            assignments = stdin::parse(&args.settings)?;
+            combo::check(&assignments, false)?;
+            let change = Change::Set(&assignments);
             (args.slot, change, &args.unlock, &args.discard)
         }
         ComboCommand::Delete {
@@ -1161,11 +1230,11 @@ fn macros<P: Port>(session: &mut Session<P>, command: &MacroCommand, json: bool)
             return Ok(());
         }
         MacroCommand::Defaults(MacroDefaultsCommand::Set {
-            assignments,
+            settings,
             unlock,
             discard,
         }) => {
-            let tap_ms = macros::parse_defaults(assignments)?;
+            let tap_ms = macros::parse_defaults(&stdin::parse::<behavior::Assignment>(settings)?)?;
             require_unlock(session, unlock)?;
             let settings = macros::set_defaults(session, tap_ms, discard.discard_unsaved)?;
             print_macro_defaults(&settings, json);
