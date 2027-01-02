@@ -3130,3 +3130,148 @@ fn reports_an_unfinished_reset() {
     keyboard.keep_sensor = true;
     assert_eq!(reset(&mut keyboard, &["--yes"]), Err(Kind::Unknown));
 }
+
+/// Runs a command that changes settings, with `input` as its standard input.
+fn piped(keyboard: &mut Keyboard, args: &[&str], input: &str) -> Result<(), Kind> {
+    let mut cli = Cli::try_parse_from([&["rokibo"], args].concat()).map_err(|_| Kind::Usage)?;
+    let (settings, single) = cli.command.expandable().unwrap();
+    crate::stdin::expand(settings, single, input.as_bytes()).map_err(|error| error.kind)?;
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    match &cli.command {
+        Command::Set(args) => crate::set(&mut session, args, false),
+        Command::Sensor(command) => crate::sensor(&mut session, command, false),
+        Command::Display(crate::DisplayCommand::Set(args)) => {
+            crate::local_set(&mut session, args, false)
+        }
+        Command::Touchpad(crate::TouchpadCommand::Set(args)) => {
+            crate::local_set(&mut session, args, false)
+        }
+        Command::Behavior(command) => crate::behavior(&mut session, command, false),
+        Command::Combo(command) => crate::combo(&mut session, command, false),
+        Command::Macro(command) => crate::macros(&mut session, command, false),
+        _ => unreachable!(),
+    }
+    .map_err(|error| error.kind)
+}
+
+#[test]
+fn copies_a_behavior_and_a_combo_from_the_standard_input() {
+    let mut keyboard = Keyboard::new();
+    let bindings = "bindings=key:ESC,Momentary Layer:1";
+    behavior(&mut keyboard, &["add", "tap-dance:0", "name=A B", bindings]).unwrap();
+    let text = printed(&mut keyboard, "tap-dance:0");
+    let add = ["behavior", "add", "tap-dance:1", "-", "name=写し"];
+    piped(&mut keyboard, &add, &text).unwrap();
+    assert_eq!(
+        printed(&mut keyboard, "tap-dance:1"),
+        text.replace("A B", "写し")
+    );
+    piped(
+        &mut keyboard,
+        &["behavior", "set", "tap-dance:1", "-"],
+        &text,
+    )
+    .unwrap();
+    assert_eq!(printed(&mut keyboard, "tap-dance:1"), text);
+
+    let add = ["add", "0", "positions=0,1", "binding=Momentary Layer:1"];
+    combo(&mut keyboard, &add).unwrap();
+    let (text, _) = printed_combo(&mut keyboard, 0);
+    let add = ["combo", "add", "1", "-", "positions=2,3"];
+    piped(&mut keyboard, &add, &text).unwrap();
+    let copy = text.replace("positions=0,1", "positions=2,3");
+    assert_eq!(printed_combo(&mut keyboard, 1).0, copy);
+    piped(&mut keyboard, &["combo", "set", "1", "-"], "enabled=false").unwrap();
+    let copy = copy.replace("enabled=true", "enabled=false");
+    assert_eq!(printed_combo(&mut keyboard, 1).0, copy);
+}
+
+#[test]
+fn copies_a_mod_morph_and_a_hold_tap_from_the_standard_input() {
+    let mut keyboard = Keyboard::new();
+    let morph = ["normal=key:BSPC", "morph=key:DEL", "mods=LSHFT,RSHFT"];
+    let add = [&["add", "mod-morph:0"], &morph[..]].concat();
+    behavior(&mut keyboard, &add).unwrap();
+    let text = printed(&mut keyboard, "mod-morph:0");
+    let add = ["behavior", "add", "mod-morph:1", "-"];
+    piped(&mut keyboard, &add, &text).unwrap();
+    assert_eq!(printed(&mut keyboard, "mod-morph:1"), text);
+
+    let set = ["set", "#4", "hold=Momentary Layer", "flavor=balanced"];
+    behavior(&mut keyboard, &[&set[..], &["name=Thumb"]].concat()).unwrap();
+    let text = printed(&mut keyboard, "Thumb");
+    piped(&mut keyboard, &["behavior", "set", "Thumb", "-"], &text).unwrap();
+    assert_eq!(printed(&mut keyboard, "Thumb"), text);
+
+    // The behaviors of some hold-taps are fixed.
+    let before = printed(&mut keyboard, "Mod-Tap");
+    let set = ["behavior", "set", "Mod-Tap", "-"];
+    assert_eq!(piped(&mut keyboard, &set, &text), Err(Kind::Usage));
+    assert_eq!(printed(&mut keyboard, "Mod-Tap"), before);
+    let own = |line: &&str| {
+        !["name=", "hold=", "tap="]
+            .iter()
+            .any(|key| line.starts_with(key))
+    };
+    let rest: Vec<_> = text.lines().filter(own).collect();
+    piped(&mut keyboard, &set, &rest.join("\n")).unwrap();
+    let after = printed(&mut keyboard, "Mod-Tap");
+    assert!(after.contains("flavor=balanced\n") && after.contains("hold=Key Press\n"));
+}
+
+#[test]
+fn restores_settings_from_the_standard_input() {
+    let mut keyboard = Keyboard::new();
+    let text = "trackball.sensitivity=3/2\ntrackball.scroll_layers=5,6\n";
+    let args = ["set", "trackball.scroll_layers=none", "-"];
+    piped(&mut keyboard, &args, text).unwrap();
+    assert_eq!(keyboard.config.pointer_scale, ratio(3, 2));
+    assert_eq!(keyboard.config.scroll_layers, 0);
+
+    let text = crate::sensor::to_text(&keyboard.sensor.state(), &crate::sensor::Key::ALL);
+    piped(&mut keyboard, &["sensor", "set", "-", "cpi=1200"], &text).unwrap();
+    let values = ps::SensorSettings {
+        cpi: Some(1200),
+        ..Sensor::new().values
+    };
+    assert_eq!(keyboard.sensor.values, values);
+
+    let args = ["display", "set", "-"];
+    piped(&mut keyboard, &args, "logo_ms=0\r\nlayout_us=true\r\n").unwrap();
+    assert_eq!(keyboard.display.values.logo_ms, Some(0));
+    assert_eq!(keyboard.display.values.layout_us, Some(true));
+
+    let args = ["combo", "defaults", "set", "-"];
+    piped(&mut keyboard, &args, "timeout_ms=60\nslow_release=true\n").unwrap();
+    let args = ["macro", "defaults", "set", "-"];
+    piped(&mut keyboard, &args, "tap_ms=40\n").unwrap();
+    let mut session = Session::open(&mut keyboard).unwrap();
+    assert_eq!(crate::combo::defaults(&mut session).unwrap().timeout_ms, 60);
+}
+
+#[test]
+fn refuses_wrong_settings_from_the_standard_input() {
+    for args in [
+        &["set"][..],
+        &["sensor", "set"],
+        &["display", "set"],
+        &["touchpad", "set"],
+        &["behavior", "set", "tap-dance:0"],
+        &["behavior", "add", "tap-dance:0"],
+        &["combo", "set", "0"],
+        &["combo", "add", "0"],
+        &["combo", "defaults", "set"],
+        &["macro", "defaults", "set"],
+    ] {
+        let mut keyboard = Keyboard::new();
+        // Mistakes come before the lock.
+        keyboard.locked = true;
+        let args = [args, &["-"]].concat();
+        for input in ["", "cpi", "unknown=1"] {
+            let result = piped(&mut keyboard, &args, input);
+            assert_eq!(result, Err(Kind::Usage), "{args:?} {input}");
+        }
+        assert_eq!(keyboard.applied, 0);
+    }
+}
