@@ -20,7 +20,7 @@
 
 ## 右側が未接続のときの設定の初期化
 
-- 状態: CLI、ファームウェア、Studio とも実装し、実機で確認済み（2027-01-02）。ファームウェアと Studio は未マージ
+- 状態: 対応済み（2027-01-02）。CLI、ファームウェア（ihiroky/zmk-config-rokibo_rev2#54）、Studio（ihiroky/rokibo-studio#30）とも実機で確認し、マージ済み
 - 右側が未接続のときは、何も変更せずに中止する。設計と確認結果は [reset-right-half-design.md](reset-right-half-design.md)
 
 ## 保存済みのキーが多いと、保存と初期化が遅くなる
