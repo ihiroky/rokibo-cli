@@ -23,3 +23,18 @@
 - 状態: 未対応（2027-01-01）
 - ドングルから初期化したとき、右側が未接続でも成功になり、センサーの設定が残る。Studio は、初期化後にセンサーを読めないと警告する
 - 途中で失敗を返すと後の初期化処理が呼ばれないため、呼び出しの順序から見直す
+
+## CLI: 標準入力と常駐プロセス
+
+- 状態: 別途検討する（2027-01-02）
+- **標準入力**: `macro` で入れる `-`（1行1項目で読む）は、ほかのサブコマンドでも使える。読み込みは共通の処理として作っておき、`combo`、`behavior` などへ広げるかを検討する
+- **常駐プロセス**: agent のような別プロセスを一定時間だけ起動したままにし、各コマンドがそこを介してキーボードとやり取りする案
+  - 期待できること: 接続と動作名の取得を毎回行わずに済む。パイプでつないだコマンドどうしがポートを取り合わない
+  - 検討すること: 起動と終了の条件、ロックの解除が続く時間への影響、プロセス間通信の方法とアクセス権、Studio がポートを使うときの解放、CLI の版が変わったときの扱い
+
+## フォークの CI: Web UI の公開に失敗する
+
+- 状態: 修正の PR を作成済み（2027-01-02）
+- フォークには GitHub Pages と Cloudflare の設定がないので、`Test and Build Web UI` の公開用ジョブ（`release`、`preview`）が失敗する。本家でだけ動かすように変える
+- PR: ihiroky/zmk-feature-runtime-macro#2、ihiroky/zmk-feature-runtime-combo#3、ihiroky/zmk-feature-custom-settings#4、ihiroky/zmk-driver-pmw3610-with-custom-studio-rpc#4。`zmk-module-runtime-input-processor` は対応済み（`925ee4a`）
+- `zmk-feature-custom-settings` の `main` は本家の写しなので直していない。本家の更新を取り込んで `main` に push すると `release` が失敗する

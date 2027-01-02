@@ -45,3 +45,7 @@ pub mod pmw3610 {
 pub mod runtime_combo {
     include!(concat!(env!("OUT_DIR"), "/cormoran.runtime_combo.rs"));
 }
+
+pub mod runtime_macro {
+    include!(concat!(env!("OUT_DIR"), "/cormoran.runtime_macro.rs"));
+}

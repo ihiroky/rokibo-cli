@@ -1,7 +1,7 @@
 # rokibo
 
 Rokibo の設定を、USB 接続したコマンドラインから参照・変更します。
-現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）、コンボです。
+現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）、コンボ、マクロです。
 
 ## インストール
 
@@ -23,7 +23,7 @@ rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=5,6
 rokibo set --wait-unlock trackball.scroll_scale=3/2
 ```
 
-- トラックボール、ディスプレイ、タッチパッド、コンボの共通設定の参照は Studio がロックされていても使えます。変更と、センサー、キー動作、各コンボの参照にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
+- トラックボール、ディスプレイ、タッチパッド、コンボとマクロの共通設定、マクロの一覧の参照は Studio がロックされていても使えます。変更と、センサー、キー動作、各コンボ、マクロの内容の参照にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
 - 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。
 - ほかのアプリの保存していない変更が機器に残っていると、`set` は何も変更せずに終わります。`--discard-unsaved` を付けると、残っている変更を破棄してから保存します。
 - `get` の出力は、そのまま `set` の引数に使えます。
@@ -106,6 +106,31 @@ rokibo combo defaults set timeout_ms=60
 - `--discard-unsaved` は、すべてのコンボと共通設定の保存していない変更を破棄します。
 
 設定の一覧は `rokibo combo set --help` と `rokibo combo defaults set --help` にあります。[zmk-config-rokibo_rev2#50](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/50) 以降のファームウェアが必要です。
+
+### マクロ
+
+```sh
+rokibo macro list
+rokibo macro add 0 name=挨拶 "text:Hello, world" delay:100 tap:key:ENTER
+rokibo macro set 0 name=署名
+rokibo macro get 0 > macro.txt
+rokibo macro set 0 - < macro.txt
+rokibo macro get 0 | rokibo macro add 1 name=写し -
+rokibo macro get 0 | rokibo macro set 0 - tap:key:ENTER
+rokibo macro delete 0
+rokibo macro defaults set tap_ms=40
+```
+
+- マクロは番号で指定します。キーマップとコンボの「Runtime Macro」は、この番号でマクロを選びます。名前を変えても番号は変わりません。
+- 手順は `step=<手順>` と書き、`step=` は省略できます。書いた順に実行します。`set` で手順を1つでも書くと、手順全体を置き換えます。
+- `tap:`、`press:`、`release:` に続く動作の書き方は、コンボの `binding` と同じです。
+- `text:` が送るのは US 配列のキーです。パソコンが JIS 配列だと、入力される記号が変わります。
+- `-` は、その位置に標準入力の各行を書いたものとして読みます。引用符は要りません。`name` が引数にもあれば引数を使い、手順は書いた順につなげます。コマンドの履歴に残らないので、パスワードなどを登録するときにも使えます。
+- 名前はほかのマクロと重複できません。
+- 1回のコマンドで変えるのは1件です。失敗したら、何も変更しません。
+- `--discard-unsaved` は、すべてのマクロと共通設定の保存していない変更を破棄します。
+
+手順の一覧は `rokibo macro set --help` にあります。一覧の参照以外には、[zmk-config-rokibo_rev2#51](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/51) 以降のファームウェアが必要です。
 
 ### 終了コード
 
