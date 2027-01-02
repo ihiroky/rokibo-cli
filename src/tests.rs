@@ -8,10 +8,12 @@ use clap::{CommandFactory, Parser};
 use prost::Message;
 
 use crate::behavior::SUBSYSTEM as BEHAVIORS;
+use crate::bluetooth::SUBSYSTEM as BLUETOOTH;
 use crate::combo::SUBSYSTEM as COMBOS;
 use crate::error::Kind;
 use crate::local::Settings;
 use crate::macros::SUBSYSTEM as MACROS;
+use crate::proto::ble_management as bt;
 use crate::proto::display as ds;
 use crate::proto::pmw3610 as ps;
 use crate::proto::runtime_behaviors as rb;
@@ -31,6 +33,7 @@ const DISPLAY_INDEX: u32 = 13;
 const TOUCHPAD_INDEX: u32 = 15;
 const COMBOS_INDEX: u32 = 17;
 const MACROS_INDEX: u32 = 19;
+const BLUETOOTH_INDEX: u32 = 21;
 
 const KEY_PRESS: u32 = 1;
 const LAYER: u32 = 2;
@@ -65,6 +68,39 @@ struct Keyboard {
     display: Display,
     combos: Combos,
     macros: Macros,
+    bluetooth: Bluetooth,
+}
+
+struct Bluetooth {
+    profiles: Vec<bt::ProfileInfo>,
+    priority: i32,
+    /// The names of the changes received.
+    changes: Vec<&'static str>,
+}
+
+impl Bluetooth {
+    fn new() -> Self {
+        let profile = |index| bt::ProfileInfo {
+            index,
+            address: "00:00:00:00:00:00".into(),
+            is_open: true,
+            ..Default::default()
+        };
+        let mut profiles: Vec<_> = (0..5).map(profile).collect();
+        profiles[0].is_active = true;
+        profiles[1] = bt::ProfileInfo {
+            index: 1,
+            name: "Laptop".into(),
+            address: "C6:05:04:03:02:01".into(),
+            is_connected: true,
+            ..Default::default()
+        };
+        Self {
+            profiles,
+            priority: 0,
+            changes: vec![],
+        }
+    }
 }
 
 struct Macros {
@@ -503,6 +539,7 @@ impl Keyboard {
             display: Display::new(),
             combos: Combos::new(),
             macros: Macros::new(),
+            bluetooth: Bluetooth::new(),
         }
     }
 
@@ -847,6 +884,68 @@ impl Keyboard {
         }
     }
 
+    fn bluetooth(
+        &mut self,
+        request: bt::request::RequestType,
+    ) -> Option<bt::response::ResponseType> {
+        use bt::{request::RequestType, response::ResponseType};
+        let ble = &mut self.bluetooth;
+        match request {
+            RequestType::GetProfiles(_) => {
+                return Some(ResponseType::GetProfiles(bt::GetProfilesResponse {
+                    profiles: ble.profiles.clone(),
+                    max_profiles: 5,
+                }));
+            }
+            RequestType::GetOutputPriority(_) => {
+                return Some(ResponseType::GetOutputPriority(
+                    bt::GetOutputPriorityResponse {
+                        priority: ble.priority,
+                    },
+                ));
+            }
+            _ if self.locked => {
+                return Some(ResponseType::Error(bt::ErrorResponse {
+                    message: "locked".into(),
+                    code: bt::ErrorCode::Locked.into(),
+                }));
+            }
+            _ if self.lost == Lost::Request => return None,
+            _ => {}
+        }
+        let success = true;
+        let response = match request {
+            RequestType::SwitchProfile(request) => {
+                ble.changes.push("select");
+                for profile in &mut ble.profiles {
+                    profile.is_active = profile.index == request.index;
+                }
+                ResponseType::SwitchProfile(bt::SwitchProfileResponse { success })
+            }
+            RequestType::SetProfileName(request) => {
+                ble.changes.push("rename");
+                ble.profiles[request.index as usize].name = request.name;
+                ResponseType::SetProfileName(bt::SetProfileNameResponse { success })
+            }
+            RequestType::UnpairProfile(request) => {
+                ble.changes.push("unpair");
+                ble.profiles[request.index as usize] = bt::ProfileInfo {
+                    index: request.index,
+                    is_open: true,
+                    ..Default::default()
+                };
+                ResponseType::UnpairProfile(bt::UnpairProfileResponse { success })
+            }
+            RequestType::SetOutputPriority(request) => {
+                ble.changes.push("output");
+                ble.priority = request.priority;
+                ResponseType::SetOutputPriority(bt::SetOutputPriorityResponse { success })
+            }
+            other => panic!("unexpected request {other:?}"),
+        };
+        (self.lost != Lost::Response).then_some(response)
+    }
+
     fn answer(&mut self, request: studio::Request) -> Option<studio::request_response::Subsystem> {
         use studio::request::Subsystem as Request;
         use studio::request_response::Subsystem as Response;
@@ -886,6 +985,7 @@ impl Keyboard {
                                     (TOUCHPAD_INDEX, vt::Settings::SUBSYSTEM),
                                     (COMBOS_INDEX, COMBOS),
                                     (MACROS_INDEX, MACROS),
+                                    (BLUETOOTH_INDEX, BLUETOOTH),
                                 ]
                                 .map(|(index, name)| custom::CustomSubsystemInfo {
                                     index,
@@ -932,6 +1032,18 @@ impl Keyboard {
                         };
                         custom::response::ResponseType::Call(custom::CallResponse {
                             subsystem_index: MACROS_INDEX,
+                            payload: response.encode_to_vec(),
+                        })
+                    }
+                    custom::request::RequestType::Call(call)
+                        if call.subsystem_index == BLUETOOTH_INDEX =>
+                    {
+                        let request = bt::Request::decode(call.payload.as_slice()).unwrap();
+                        let response = bt::Response {
+                            response_type: Some(self.bluetooth(request.request_type?)?),
+                        };
+                        custom::response::ResponseType::Call(custom::CallResponse {
+                            subsystem_index: BLUETOOTH_INDEX,
                             payload: response.encode_to_vec(),
                         })
                     }
@@ -1175,6 +1287,7 @@ fn reads_the_device() {
             SENSOR,
             COMBOS,
             MACROS,
+            BLUETOOTH,
             BEHAVIORS,
             vt::Settings::SUBSYSTEM,
             ds::Settings::SUBSYSTEM,
@@ -1597,6 +1710,7 @@ fn subsystems_number_their_errors_the_same_way() {
             ds::ErrorCode::try_from(code).unwrap().as_str_name(),
             vt::ErrorCode::try_from(code).unwrap().as_str_name(),
             cb::ErrorCode::try_from(code).unwrap().as_str_name(),
+            bt::ErrorCode::try_from(code).unwrap().as_str_name(),
         ] {
             assert_eq!(other, name);
         }
@@ -2387,4 +2501,108 @@ fn refuses_macros_of_older_firmware() {
         );
     }
     assert_eq!(keyboard.applied, 0);
+}
+
+fn bluetooth(keyboard: &mut Keyboard, args: &[&str]) -> Result<(), Kind> {
+    let args = [&["rokibo", "bluetooth"], args].concat();
+    let Command::Bluetooth(command) = Cli::try_parse_from(args).unwrap().command else {
+        unreachable!()
+    };
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    crate::bluetooth(&mut session, &command, false).map_err(|error| error.kind)
+}
+
+#[test]
+fn changes_the_bluetooth_profiles_and_the_output() {
+    let mut keyboard = Keyboard::new();
+    bluetooth(&mut keyboard, &["select", "1"]).unwrap();
+    bluetooth(&mut keyboard, &["rename", "1", "仕事用PC"]).unwrap();
+    bluetooth(&mut keyboard, &["output", "ble"]).unwrap();
+    let ble = &keyboard.bluetooth;
+    assert!(ble.profiles[1].is_active && !ble.profiles[0].is_active);
+    assert_eq!(ble.profiles[1].name, "仕事用PC");
+    assert_eq!(ble.priority, bt::OutputPriority::Ble as i32);
+    assert_eq!(
+        crate::bluetooth::to_text(&ble.profiles[1]),
+        "* 1  接続中  C6:05:04:03:02:01  仕事用PC"
+    );
+    assert_eq!(
+        crate::bluetooth::to_text(&ble.profiles[2]),
+        "  2  未ペアリング"
+    );
+    assert!(crate::bluetooth::to_json(&ble.profiles[2])["address"].is_null());
+
+    bluetooth(&mut keyboard, &["rename", "1", ""]).unwrap();
+    assert_eq!(keyboard.bluetooth.profiles[1].name, "");
+
+    // Nothing is sent when the value is already there.
+    keyboard.bluetooth.changes.clear();
+    bluetooth(&mut keyboard, &["select", "1"]).unwrap();
+    bluetooth(&mut keyboard, &["rename", "1", ""]).unwrap();
+    bluetooth(&mut keyboard, &["output", "ble"]).unwrap();
+    assert!(keyboard.bluetooth.changes.is_empty());
+}
+
+#[test]
+fn unpairs_only_when_told_to() {
+    let mut keyboard = Keyboard::new();
+    assert_eq!(bluetooth(&mut keyboard, &["unpair", "1"]), Err(Kind::Usage));
+    assert!(keyboard.bluetooth.changes.is_empty());
+    bluetooth(&mut keyboard, &["unpair", "1", "--yes"]).unwrap();
+    assert!(keyboard.bluetooth.profiles[1].is_open);
+}
+
+#[test]
+fn refuses_wrong_bluetooth_arguments_before_unlocking() {
+    let mut keyboard = Keyboard::new();
+    keyboard.locked = true;
+    for args in [
+        &["select", "5"][..],
+        &["rename", "0", "x"],
+        &["rename", "1", "12345678901234567890123456789012"],
+        &["rename", "1", "a\nb"],
+        &["unpair", "0", "--yes"],
+        &["unpair", "1"],
+    ] {
+        assert_eq!(bluetooth(&mut keyboard, args), Err(Kind::Usage), "{args:?}");
+    }
+    for args in [
+        &["select", "1"][..],
+        &["rename", "1", "x"],
+        &["unpair", "1", "--yes"],
+        &["output", "ble"],
+    ] {
+        assert_eq!(
+            bluetooth(&mut keyboard, args),
+            Err(Kind::Locked),
+            "{args:?}"
+        );
+    }
+    bluetooth(&mut keyboard, &["list"]).unwrap();
+    bluetooth(&mut keyboard, &["output"]).unwrap();
+    assert!(keyboard.bluetooth.changes.is_empty());
+    keyboard.unlock_after = Some(2);
+    bluetooth(&mut keyboard, &["select", "1", "--wait-unlock"]).unwrap();
+}
+
+#[test]
+fn checks_bluetooth_when_the_response_is_lost() {
+    for args in [
+        &["select", "1"][..],
+        &["rename", "1", "x"],
+        &["unpair", "1", "--yes"],
+        &["output", "ble"],
+    ] {
+        let mut keyboard = Keyboard::new();
+        keyboard.lost = Lost::Response;
+        assert_eq!(bluetooth(&mut keyboard, args), Ok(()), "{args:?}");
+        let mut keyboard = Keyboard::new();
+        keyboard.lost = Lost::Request;
+        assert_eq!(
+            bluetooth(&mut keyboard, args),
+            Err(Kind::Unknown),
+            "{args:?}"
+        );
+    }
 }

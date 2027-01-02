@@ -1,4 +1,5 @@
 mod behavior;
+mod bluetooth;
 mod combo;
 mod error;
 mod keys;
@@ -41,7 +42,8 @@ const PRODUCT: &str = "rokibo";
   rokibo behavior list
   rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS
   rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC
-  rokibo macro add 0 name=挨拶 text:Hello tap:key:ENTER"
+  rokibo macro add 0 name=挨拶 text:Hello tap:key:ENTER
+  rokibo bluetooth select 0"
 )]
 struct Cli {
     /// シリアルポート。省略すると接続中の Rokibo を探します
@@ -84,6 +86,9 @@ enum Command {
     /// マクロ（登録した順のキー入力）を参照・変更します。一覧はロック中でも使えます
     #[command(subcommand)]
     Macro(MacroCommand),
+    /// Bluetooth のプロファイルと、入力の出力優先順位を参照・変更します。参照はロック中でも使えます
+    #[command(subcommand)]
+    Bluetooth(BluetoothCommand),
 }
 
 impl Command {
@@ -97,6 +102,57 @@ impl Command {
             _ => None,
         }
     }
+}
+
+const BLUETOOTH_HELP: &str = "\
+PROFILE はプロファイルの番号で、0から始まります。キーマップの BT_SEL と同じ番号です。bluetooth list で確認できます。";
+
+#[derive(Subcommand)]
+enum BluetoothCommand {
+    /// プロファイルを一覧にします。* は選択中を表します
+    List,
+    /// プロファイルを切り替えます
+    ///
+    /// 機器が接続されていないプロファイルに切り替えると、キーボードが自動でロックします。
+    #[command(after_help = BLUETOOTH_HELP)]
+    Select {
+        #[arg(value_name = "PROFILE")]
+        profile: u32,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// ペアリング済みのプロファイルに名前を付けます
+    #[command(after_help = BLUETOOTH_HELP)]
+    Rename {
+        #[arg(value_name = "PROFILE")]
+        profile: u32,
+        /// UTF-8 で31バイト以内の名前。空文字列 "" を指定すると名前を消します
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// ペアリングを解除します。元に戻すには、機器側の登録も消してペアリングし直します
+    #[command(after_help = BLUETOOTH_HELP)]
+    Unpair {
+        #[arg(value_name = "PROFILE")]
+        profile: u32,
+        /// 解除を実行します。付けなければ、相手を表示するだけで終わります
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// USB と Bluetooth の両方につながっているときの入力先を、表示または変更します
+    ///
+    /// ble に変えると、USB では通信できなくなることがあります。ドングルは、USB を挿し直すと usb に戻ります。
+    Output {
+        /// 優先する入力先。省略すると現在の値を表示します
+        #[arg(value_name = "OUTPUT")]
+        output: Option<bluetooth::Output>,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
 }
 
 #[derive(Args)]
@@ -243,7 +299,7 @@ Hold-Tap:
   \"Momentary Layer:1\"        動作名と引数。引数は : で区切ります";
 
 const COMBO_HELP: &str = "\
-SLOT はコンボの番号で、0から始まります。combo list で確認できます。Studio で名前のないコンボに付く番号より1小さい値です。
+SLOT はコンボの番号で、0から始まります。combo list で確認できます。
 
 設定:
   name                   表示名
@@ -534,6 +590,7 @@ fn run(cli: &mut Cli) -> Result<()> {
         Command::Behavior(command) => behavior(&mut session, command, cli.json),
         Command::Combo(command) => combo(&mut session, command, cli.json),
         Command::Macro(command) => macros(&mut session, command, cli.json),
+        Command::Bluetooth(command) => bluetooth(&mut session, command, cli.json),
     }
 }
 
@@ -943,6 +1000,86 @@ fn macros<P: Port>(session: &mut Session<P>, command: &MacroCommand, json: bool)
         return Ok(());
     }
     print_macro(&state, &catalog, json);
+    Ok(())
+}
+
+fn bluetooth<P: Port>(
+    session: &mut Session<P>,
+    command: &BluetoothCommand,
+    json: bool,
+) -> Result<()> {
+    // Mistakes are reported before asking the user to unlock.
+    let changed = match command {
+        BluetoothCommand::List => {
+            let profiles = bluetooth::profiles(session)?;
+            if json {
+                print_json(&profiles.iter().map(bluetooth::to_json).collect());
+            } else {
+                for profile in &profiles {
+                    println!("{}", bluetooth::to_text(profile));
+                }
+            }
+            return Ok(());
+        }
+        BluetoothCommand::Select { profile, unlock } => {
+            bluetooth::profile(session, *profile)?;
+            require_unlock(session, unlock)?;
+            bluetooth::select(session, *profile)?
+        }
+        BluetoothCommand::Rename {
+            profile,
+            name,
+            unlock,
+        } => {
+            bluetooth::check_name(name)?;
+            bluetooth::paired_profile(session, *profile)?;
+            require_unlock(session, unlock)?;
+            bluetooth::rename(session, *profile, name)?
+        }
+        BluetoothCommand::Unpair {
+            profile,
+            yes,
+            unlock,
+        } => {
+            let target = bluetooth::paired_profile(session, *profile)?;
+            if !yes {
+                return Err(Error::usage(format!(
+                    "次のペアリングを解除するには --yes を付けてください。何も変更していません。\n{}",
+                    bluetooth::to_text(&target)
+                )));
+            }
+            require_unlock(session, unlock)?;
+            bluetooth::unpair(session, *profile, &target.address)?;
+            eprintln!("解除しました: {}", bluetooth::to_text(&target).trim_start());
+            return Ok(());
+        }
+        BluetoothCommand::Output { output, unlock } => {
+            let output = match output {
+                None => bluetooth::output(session)?,
+                Some(output) => {
+                    require_unlock(session, unlock)?;
+                    bluetooth::set_output(session, *output)?;
+                    if *output == bluetooth::Output::Ble {
+                        eprintln!(
+                            "USB で通信できなくなった場合は、USB を挿し直してください。ドングルは usb に戻ります。"
+                        );
+                    }
+                    *output
+                }
+            };
+            if json {
+                print_json(&serde_json::json!({ "output": output.name() }));
+            } else {
+                println!("{}", output.name());
+            }
+            return Ok(());
+        }
+    };
+    if json {
+        print_json(&bluetooth::to_json(&changed));
+    } else {
+        println!("{}", bluetooth::to_text(&changed));
+    }
     Ok(())
 }
 

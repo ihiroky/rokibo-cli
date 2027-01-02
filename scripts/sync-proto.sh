@@ -34,6 +34,8 @@ combo=zmk-feature-runtime-combo
 combo_rev=$(pinned "$combo")
 macro=zmk-feature-runtime-macro
 macro_rev=$(pinned "$macro")
+ble=zmk-module-ble-management
+ble_rev=$(pinned "$ble")
 config_rev=$(git -C "$config" rev-parse HEAD)
 zmk_rev=$(git -C "$workspace/zmk" rev-parse HEAD)
 messages=modules/msgs/zmk-studio-messages
@@ -52,6 +54,7 @@ copy "$touchpad" "$touchpad_rev" proto/ihiroky/virtual_touchpad/virtual_touchpad
 copy "$sensor" "$sensor_rev" proto/cormoran/pmw3610/pmw3610.proto cormoran/pmw3610.proto
 copy "$combo" "$combo_rev" proto/cormoran/runtime_combo/runtime_combo.proto cormoran/runtime_combo.proto
 copy "$macro" "$macro_rev" proto/cormoran/runtime_macro/runtime_macro.proto cormoran/runtime_macro.proto
+copy "$ble" "$ble_rev" proto/zmk/ble_management/ble_management.proto cormoran/ble_management.proto
 # All cormoran modules have the same license text.
 copy "$sensor" "$sensor_rev" LICENSE cormoran/LICENSE
 
@@ -79,4 +82,5 @@ Copied by \`scripts/sync-proto.sh\`. Do not edit.
 - \`cormoran/pmw3610.proto\`: https://github.com/ihiroky/$sensor $sensor_rev
 - \`cormoran/runtime_combo.proto\`: https://github.com/ihiroky/$combo $combo_rev
 - \`cormoran/runtime_macro.proto\`: https://github.com/ihiroky/$macro $macro_rev
+- \`cormoran/ble_management.proto\`: https://github.com/ihiroky/$ble $ble_rev
 EOF
