@@ -1,7 +1,7 @@
 # rokibo
 
 Rokibo の設定を、USB 接続したコマンドラインから参照・変更します。
-現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）、コンボ、マクロ、Bluetooth の接続先です。
+現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キーマップ、キー動作（Hold-Tap、Tap Dance、Mod-Morph）、コンボ、マクロ、Bluetooth の接続先です。
 
 ## インストール
 
@@ -23,8 +23,8 @@ rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=5,6
 rokibo set --wait-unlock trackball.scroll_scale=3/2
 ```
 
-- トラックボール、ディスプレイ、タッチパッド、コンボとマクロの共通設定、マクロの一覧、Bluetooth の接続先の参照は Studio がロックされていても使えます。変更と、センサー、キー動作、各コンボ、マクロの内容の参照にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
-- 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。
+- トラックボール、ディスプレイ、タッチパッド、コンボとマクロの共通設定、マクロの一覧、Bluetooth の接続先の参照は Studio がロックされていても使えます。変更と、センサー、キーマップ、キー動作、各コンボ、マクロの内容の参照にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
+- 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。キーマップだけは例外です（[キーマップ](#キーマップ)）。
 - ほかのアプリの保存していない変更が機器に残っていると、`set` は何も変更せずに終わります。`--discard-unsaved` を付けると、残っている変更を破棄してから保存します。
 - `get` の出力は、そのまま `set` の引数に使えます。
 - `--json` では、倍率を数値、レイヤーを番号の配列で出力します。`1/3` のように小数で表し切れない倍率は近似値になります。
@@ -63,6 +63,31 @@ rokibo touchpad set scroll_scale_percent=300 invert_y=false
 
 設定の一覧は `rokibo display set --help` と `rokibo touchpad set --help` にあります。[zmk-config-rokibo_rev2#49](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/49) 以降のファームウェアが必要です。
 
+### キーマップ
+
+```sh
+rokibo keymap list
+rokibo keymap get 0
+rokibo keymap get 0 30 33
+rokibo keymap set 0 30=key:ESC 33="Layer-Tap:2:BSPC"
+rokibo keymap get 0 > base.txt
+rokibo keymap set 0 - < base.txt
+rokibo keymap get 0 | rokibo keymap set 5 - 0=key:Q
+rokibo keymap rename 5 マウス
+```
+
+- レイヤーの番号とキーの位置は0から始まります。キーの位置は Studio の表示より1小さい値で、配置図は `rokibo keymap set --help` にあります。
+- 動作の書き方はキー動作やコンボと同じです。`"Runtime Macro:0"` のように、作ったマクロやキー動作も指定できます。
+- 名前の付いた引数は、`"Mouse Key Press:MB1"` や `"Bluetooth:Select Profile:0"` のように名前で表示します。指定には番号も使えます。
+- 1回の `set` で変えるのは1レイヤーです。書かなかったキーは変えません。
+- `-` は、標準入力の各行を書いたものとして読みます。同じ位置が引数にもあれば、引数を使います。
+- キーは1つずつ保存されます。途中で失敗すると一部のキーだけが変わることがあり、その場合は変わったキーを表示して終了コード5で終わります。同じコマンドをもう一度実行すると、残りのキーを変更します。
+- `set` を途中で止めると、保存していない変更が再起動まで残ることがあります。続けて変更するには `--discard-unsaved` を付けます。
+- `--discard-unsaved` は、全レイヤーの割り当て、レイヤーの順序、物理配列の保存していない変更を破棄します。
+- レイヤー名は19バイト以内です。ほかのアプリで変えて保存していないレイヤー名は検出できず、次の保存で一緒に保存されます。
+
+ファームウェアの更新は要りません。
+
 ### キー動作
 
 ```sh
@@ -81,7 +106,7 @@ rokibo behavior reset tap-dance:0
 - `add` は空いている番号にだけ作成します。削除した番号がキーマップに残っていると、そのキーが新しい定義で動きます。
 - `reset` は Tap Dance と Mod-Morph の定義を削除し、Hold-Tap を初期設定に戻します。
 - `get` の出力は1行が `set` の引数1つです。空白を含むので、ほかの動作に写すときは `rokibo behavior get tap-dance:0 | tr '\n' '\0' | xargs -0 rokibo behavior add tap-dance:1` のように渡します。
-- 作った定義をキーに割り当てるには Studio を使います。
+- 作った定義をキーに割り当てるには [`keymap set`](#キーマップ) を使います。
 - `--discard-unsaved` は、すべてのキー動作の保存していない変更を破棄します。
 
 設定の一覧は `rokibo behavior set --help` にあります。キー動作の変更には、[zmk-config-rokibo_rev2#47](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/47) 以降のファームウェアが必要です。
