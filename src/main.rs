@@ -1,7 +1,9 @@
+mod apply;
 mod behavior;
 mod bluetooth;
 mod combo;
 mod error;
+mod file;
 mod keymap;
 mod keys;
 mod local;
@@ -49,6 +51,8 @@ const RELEASE_TIME: Duration = Duration::from_secs(1);
   rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC
   rokibo macro add 0 name=挨拶 text:Hello tap:key:ENTER
   rokibo bluetooth select 0
+  rokibo export > rokibo.txt
+  rokibo apply --dry-run rokibo.txt
   rokibo reset --yes"
 )]
 struct Cli {
@@ -98,6 +102,19 @@ enum Command {
     /// Bluetooth のプロファイルと、入力の出力優先順位を参照・変更します。参照はロック中でも使えます
     #[command(subcommand)]
     Bluetooth(BluetoothCommand),
+    /// 設定をファイルの形式で標準出力に書きます。apply で読み込めます
+    ///
+    /// Bluetooth の設定は含みません。マクロの内容は平文で書きます。
+    Export {
+        /// 書き出す種類。省略するとすべて書き出します
+        #[arg(value_name = "KIND")]
+        kinds: Vec<file::Kind>,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// ファイルの設定のうち、現在の値と違うものだけを保存します。ロックの解除が必要です
+    #[command(after_help = APPLY_HELP)]
+    Apply(ApplyArgs),
     /// すべての設定を初期値に戻します。元に戻せません。ロックの解除が必要です
     ///
     /// キーマップ、キー動作、コンボ、マクロ、トラックボール、センサー、ディスプレイ、タッチパッドの設定と、ほかのアプリの保存していない変更を消します。
@@ -142,6 +159,51 @@ impl Command {
             _ => None,
         }
     }
+}
+
+const APPLY_HELP: &str = "\
+ファイルの形式は、見出しと、その下に並べた get の出力です。export で作れます。
+  # コメント
+  [combo 0]
+  name=Esc
+  positions=0,1
+  binding=key:ESC
+  [keymap 0]
+  name=Base
+  30=key:ESC
+  [unused]
+  combo=1,2
+
+見出し:
+  [macro 番号] [macro defaults] [behavior 対象] [combo 番号] [combo defaults]
+  [keymap レイヤー] [trackball] [display] [touchpad] [sensor] [unused]
+書かなかった見出しと設定は変更しません。[unused] に書いた番号の、マクロ（macro）、コンボ（combo）、
+Tap Dance（tap-dance）、Mod-Morph（mod-morph）は削除します。同じ番号の見出しがあれば、見出しを優先します。
+
+保存を始める前にファイル全体を検証し、誤りがあれば何も変更しません。ただし、センサー、ディスプレイ、
+タッチパッドの値の範囲は、保存するときにキーボードが確かめます。
+保存は1件ずつ行います。途中で失敗するとそこで止まり、保存済みの設定は元に戻しません。
+1件以上を保存した後に失敗したときは、終了コード5で終わります。
+
+例:
+  rokibo export > rokibo.txt
+  rokibo apply --dry-run rokibo.txt
+  rokibo apply rokibo.txt";
+
+#[derive(Args)]
+struct ApplyArgs {
+    /// 読み込むファイル。- は標準入力を表します
+    #[arg(value_name = "FILE")]
+    file: String,
+    /// 検証と差分の表示だけを行います。何も変更しません
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    unlock: Unlock,
+    /// ファイルに書かれた対象に保存していない変更が残っていたら、破棄してから変更します。
+    /// 同じ種類の、ファイルにない対象の未保存の変更も破棄します
+    #[arg(long)]
+    discard_unsaved: bool,
 }
 
 const KEYMAP_HELP: &str = "\
@@ -731,6 +793,13 @@ fn run(cli: &mut Cli) -> Result<()> {
     if let Some((settings, single)) = cli.command.expandable() {
         stdin::expand(settings, single, std::io::stdin())?;
     }
+    let sections = match &cli.command {
+        Command::Apply(args) => file::read(&args.file, std::io::stdin())?,
+        Command::Export { .. } if cli.json => {
+            return Err(Error::usage("export では --json を使えません。"));
+        }
+        _ => Vec::new(),
+    };
     let path = match &cli.port {
         Some(path) => path.clone(),
         None => find_port()?,
@@ -750,8 +819,39 @@ fn run(cli: &mut Cli) -> Result<()> {
         Command::Combo(command) => combo(&mut session, command, cli.json),
         Command::Macro(command) => macros(&mut session, command, cli.json),
         Command::Bluetooth(command) => bluetooth(&mut session, command, cli.json),
+        Command::Export { kinds, unlock } => export(&mut session, kinds, unlock),
+        Command::Apply(args) => apply(&mut session, &sections, args, cli.json),
         Command::Reset { yes, unlock } => reset(&mut session, *yes, unlock),
     }
+}
+
+fn export<P: Port>(session: &mut Session<P>, kinds: &[file::Kind], unlock: &Unlock) -> Result<()> {
+    use file::Kind::{Display, Touchpad, Trackball};
+    let readable = |kind: &file::Kind| matches!(kind, Trackball | Display | Touchpad);
+    if kinds.is_empty() || !kinds.iter().all(readable) {
+        require_unlock(session, unlock)?;
+    }
+    print!("{}", file::export(session, kinds)?);
+    Ok(())
+}
+
+fn apply<P: Port>(
+    session: &mut Session<P>,
+    sections: &[file::Section],
+    args: &ApplyArgs,
+    json: bool,
+) -> Result<()> {
+    if args.dry_run {
+        require_unlock(session, &args.unlock)?;
+    } else {
+        unlock_and_release(session, &args.unlock)?;
+    }
+    let options = apply::Options {
+        dry_run: args.dry_run,
+        discard_unsaved: args.discard_unsaved,
+        json,
+    };
+    apply::run(session, sections, &options)
 }
 
 fn find_port() -> Result<String> {
@@ -1376,7 +1476,7 @@ fn print_macro_defaults(settings: &proto::runtime_macro::MacroGlobalSettings, js
     if json {
         print_json(&serde_json::json!({ "tap_ms": settings.tap_ms }));
     } else {
-        println!("tap_ms={}", settings.tap_ms);
+        print!("{}", macros::defaults_text(settings));
     }
     if settings.unsaved {
         eprintln!("注意: 保存していない変更を含みます。");
@@ -1421,7 +1521,9 @@ fn print_behaviors(entries: &[behavior::Entry], catalog: &behavior::Catalog, jso
         print_json(&entries.iter().map(|entry| entry.to_json(catalog)).collect());
         return;
     }
-    let width = entries.iter().map(|entry| entry.target().chars().count());
+    let width = entries
+        .iter()
+        .map(|entry| entry.target().to_string().chars().count());
     let width = width.max().unwrap_or(0);
     for entry in entries {
         let state = match (entry.unsaved(), entry.customized()) {
@@ -1429,7 +1531,11 @@ fn print_behaviors(entries: &[behavior::Entry], catalog: &behavior::Catalog, jso
             (false, true) => "変更済み",
             (false, false) => "初期設定",
         };
-        let line = format!("{:width$}  {state}  {}", entry.target(), entry.name());
+        let line = format!(
+            "{:width$}  {state}  {}",
+            entry.target().to_string(),
+            entry.name()
+        );
         println!("{}", line.trim_end());
     }
 }

@@ -186,7 +186,7 @@ fn settings<P: Port>(
     }
 }
 
-fn discard<P: Port>(session: &mut Session<P>) -> Result<()> {
+pub fn discard<P: Port>(session: &mut Session<P>) -> Result<()> {
     request(session, RequestType::Discard(pb::DiscardRequest {}))?;
     eprintln!("保存していない変更を破棄しました。");
     Ok(())
@@ -210,7 +210,7 @@ pub fn require_api(settings: &pb::GlobalSettings) -> Result<()> {
 }
 
 /// Returns the number of slots.
-fn slots<P: Port>(session: &mut Session<P>) -> Result<u32> {
+pub fn slots<P: Port>(session: &mut Session<P>) -> Result<u32> {
     let settings = defaults(session)?;
     require_api(&settings)?;
     Ok(settings.max_combo)
@@ -224,7 +224,8 @@ fn read<P: Port>(session: &mut Session<P>, slot: u32) -> Result<pb::Combo> {
     )
 }
 
-fn find<P: Port>(session: &mut Session<P>, slot: u32) -> Result<pb::Combo> {
+/// Also returns an unused slot, but not one that does not exist.
+pub fn find<P: Port>(session: &mut Session<P>, slot: u32) -> Result<pb::Combo> {
     let slots = slots(session)?;
     if slot >= slots {
         return Err(Error::usage(format!(
@@ -235,7 +236,7 @@ fn find<P: Port>(session: &mut Session<P>, slot: u32) -> Result<pb::Combo> {
     read(session, slot)
 }
 
-fn unused(combo: &pb::Combo) -> bool {
+pub fn unused(combo: &pb::Combo) -> bool {
     match combo.source() {
         ComboSource::Empty => true,
         // A deleted default.
@@ -285,14 +286,22 @@ pub fn change<P: Port>(
         before = read(session, slot)?;
         apply = plan(catalog, &before, change)?;
     }
+    store(session, &before, apply)
+}
 
+/// Stores what `plan` returned for `before`, or nothing.
+pub fn store<P: Port>(
+    session: &mut Session<P>,
+    before: &pb::Combo,
+    apply: pb::ApplyComboRequest,
+) -> Result<pb::Combo> {
     let error = match combo(session, RequestType::ApplyCombo(apply.clone())) {
         Err(error) if error.kind == Kind::Timeout => error,
         result => return result,
     };
     // The device may have stored the combo and only the response got lost.
     let unknown = || unknown(&error, "combo list");
-    let actual = read(session, slot).map_err(|_| unknown())?;
+    let actual = read(session, before.index).map_err(|_| unknown())?;
     if !actual.unsaved && is_stored(&apply, &actual) {
         Ok(actual)
     } else if actual.revision == before.revision {
@@ -309,7 +318,11 @@ fn unknown(error: &Error, command: &str) -> Error {
     )
 }
 
-fn plan(catalog: &Catalog, before: &pb::Combo, change: &Change) -> Result<pb::ApplyComboRequest> {
+pub fn plan(
+    catalog: &Catalog,
+    before: &pb::Combo,
+    change: &Change,
+) -> Result<pb::ApplyComboRequest> {
     let slot = before.index;
     let mut apply = pb::ApplyComboRequest {
         index: slot,
@@ -346,6 +359,37 @@ fn plan(catalog: &Catalog, before: &pb::Combo, change: &Change) -> Result<pb::Ap
     Ok(apply)
 }
 
+/// The combo after `store`, unless it is deleted.
+pub fn planned(before: &pb::Combo, apply: &pb::ApplyComboRequest) -> pb::Combo {
+    let mut combo = before.clone();
+    if unused(before) {
+        combo = pb::Combo {
+            index: before.index,
+            enabled: true,
+            ..Default::default()
+        };
+    }
+    if !apply.key_positions.is_empty() {
+        combo.key_positions = apply.key_positions.clone();
+    }
+    combo.behavior = apply.behavior.or(combo.behavior);
+    if let Some(name) = &apply.name {
+        combo.name = name.clone();
+    }
+    let set = |to: &mut u32, from: Option<u32>| *to = from.unwrap_or(*to);
+    set(&mut combo.layer_mask, apply.layer_mask);
+    set(&mut combo.timeout_ms, apply.timeout_ms);
+    set(
+        &mut combo.require_prior_idle_ms,
+        apply.require_prior_idle_ms,
+    );
+    combo.enabled = apply.enabled.unwrap_or(combo.enabled);
+    combo.slow_release_override = apply
+        .slow_release_override
+        .unwrap_or(combo.slow_release_override);
+    combo
+}
+
 fn is_stored(apply: &pb::ApplyComboRequest, combo: &pb::Combo) -> bool {
     fn same<T: PartialEq>(wanted: &Option<T>, actual: &T) -> bool {
         wanted.as_ref().is_none_or(|wanted| wanted == actual)
@@ -370,7 +414,7 @@ fn sorted(positions: &[u32]) -> Vec<u32> {
     positions
 }
 
-fn plan_defaults(assignments: &[Assignment]) -> Result<pb::ApplyGlobalSettingsRequest> {
+pub fn plan_defaults(assignments: &[Assignment]) -> Result<pb::ApplyGlobalSettingsRequest> {
     let mut apply = pb::ApplyGlobalSettingsRequest::default();
     for Assignment { key, value } in assignments {
         let result = match key.as_str() {
@@ -389,13 +433,37 @@ pub fn set_defaults<P: Port>(
     assignments: &[Assignment],
     discard_unsaved: bool,
 ) -> Result<pb::GlobalSettings> {
-    let mut apply = plan_defaults(assignments)?;
+    let apply = plan_defaults(assignments)?;
     let mut before = defaults(session)?;
     require_api(&before)?;
     if before.unsaved && discard_unsaved {
         discard(session)?;
         before = defaults(session)?;
     }
+    store_defaults(session, &before, apply)
+}
+
+/// The settings after `store_defaults`.
+pub fn planned_defaults(
+    before: &pb::GlobalSettings,
+    apply: &pb::ApplyGlobalSettingsRequest,
+) -> pb::GlobalSettings {
+    pb::GlobalSettings {
+        timeout_ms: apply.timeout_ms.unwrap_or(before.timeout_ms),
+        slow_release: apply.slow_release.unwrap_or(before.slow_release),
+        require_prior_idle_ms: apply
+            .require_prior_idle_ms
+            .unwrap_or(before.require_prior_idle_ms),
+        ..*before
+    }
+}
+
+/// Stores all the values if the settings are still `before`, or none of them.
+pub fn store_defaults<P: Port>(
+    session: &mut Session<P>,
+    before: &pb::GlobalSettings,
+    mut apply: pb::ApplyGlobalSettingsRequest,
+) -> Result<pb::GlobalSettings> {
     apply.expected_revision = Some(before.revision);
 
     let error = match settings(session, RequestType::ApplyGlobalSettings(apply)) {

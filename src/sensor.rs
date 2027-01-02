@@ -162,6 +162,16 @@ pub fn settings_of(assignments: &[Assignment]) -> pb::SensorSettings {
     settings
 }
 
+/// The state after `Sensor::apply`.
+pub fn planned(before: &pb::SettingsState, assignments: &[Assignment]) -> pb::SettingsState {
+    let mut after = before.clone();
+    let values = after.values.get_or_insert_default();
+    for assignment in assignments {
+        assign(values, assignment);
+    }
+    after
+}
+
 /// Sends a request and waits for the answer of the half that handles it.
 fn request<P: Port>(session: &mut Session<P>, request_type: RequestType) -> Result<ResponseType> {
     let request = pb::Request {
@@ -262,17 +272,20 @@ impl Sensor {
         )?)
     }
 
-    fn discard<P: Port>(self, session: &mut Session<P>) -> Result<pb::SettingsState> {
-        settings(request(
+    pub fn discard<P: Port>(self, session: &mut Session<P>) -> Result<pb::SettingsState> {
+        let state = settings(request(
             session,
             RequestType::Discard(pb::DiscardRequest {
                 source: self.source,
                 device_index: self.device_index,
             }),
-        )?)
+        )?)?;
+        eprintln!("保存していない変更を破棄しました。");
+        Ok(state)
     }
 
-    fn apply<P: Port>(
+    /// Stores all the values if the settings are still `before`, or none of them.
+    pub fn apply<P: Port>(
         self,
         session: &mut Session<P>,
         before: &pb::SettingsState,
@@ -330,7 +343,6 @@ impl Sensor {
             // The device has found the values valid, so it is fine to discard now.
             Err(error) if error.kind == Kind::Conflict && before.unsaved && discard_unsaved => {
                 let before = self.discard(session)?;
-                eprintln!("保存していない変更を破棄しました。");
                 self.apply(session, &before, values)
             }
             result => result,

@@ -96,6 +96,8 @@ struct Keymap {
     save_only: Option<usize>,
     /// Loses a kind of request or its response.
     lost: Option<(&'static str, Lost)>,
+    /// Another client stores a key and a name in layer 0 after this many reads.
+    change_after: Option<u32>,
 }
 
 impl Keymap {
@@ -123,6 +125,7 @@ impl Keymap {
             refuse: None,
             save_only: None,
             lost: None,
+            change_after: None,
         }
     }
 
@@ -176,6 +179,18 @@ impl Keymap {
         let lost = lost.map_or(Lost::Nothing, |(_, lost)| lost);
         if lost == Lost::Request {
             return None;
+        }
+        if kind.is_empty() && matches!(request, Request::GetKeymap(_)) {
+            self.change_after = match self.change_after {
+                Some(0) => {
+                    for layers in [&mut self.layers, &mut self.stored] {
+                        layers[0].bindings[0].behavior_id = KEY_PRESS as i32;
+                        layers[0].name = "Other".into();
+                    }
+                    None
+                }
+                left => left.map(|left| left - 1),
+            };
         }
         let response = match request {
             Request::GetKeymap(_) => Response::GetKeymap(km::Keymap {
@@ -2828,6 +2843,7 @@ fn keymap(keyboard: &mut Keyboard, args: &[&str], input: &str) -> Result<(), (Ki
     };
     let mut session = Session::open(keyboard).unwrap();
     session.timeout = Duration::from_millis(30);
+    session.save_timeout = Duration::from_millis(60);
     crate::keymap(&mut session, &command, false).map_err(error)
 }
 
@@ -3273,5 +3289,456 @@ fn refuses_wrong_settings_from_the_standard_input() {
             assert_eq!(result, Err(Kind::Usage), "{args:?} {input}");
         }
         assert_eq!(keyboard.applied, 0);
+    }
+}
+
+fn export(keyboard: &mut Keyboard, kinds: &[crate::file::Kind]) -> Result<String, Kind> {
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(200);
+    crate::file::export(&mut session, kinds).map_err(|error| error.kind)
+}
+
+fn apply(keyboard: &mut Keyboard, args: &[&str], file: &str) -> Result<(), (Kind, String)> {
+    let all = ["rokibo", "apply", "-"].iter().chain(args);
+    let Command::Apply(args) = Cli::try_parse_from(all).unwrap().command else {
+        panic!();
+    };
+    let sections = crate::file::read(&args.file, file.as_bytes());
+    sections
+        .and_then(|sections| {
+            let mut session = Session::open(keyboard)?;
+            session.timeout = Duration::from_millis(200);
+            session.save_timeout = Duration::from_millis(200);
+            crate::apply(&mut session, &sections, &args, false)
+        })
+        .map_err(|error| (error.kind, error.to_string()))
+}
+
+/// A keyboard with something in every kind of slot.
+fn filled_keyboard() -> Keyboard {
+    let mut keyboard = Keyboard::new();
+    let file = "\
+[macro 0]
+name=A
+step=text:  a b\x20
+step=tap:key:ENTER
+[macro 1]
+name=B
+step=delay:5
+[behavior tap-dance:2]
+bindings=key:ESC,key:CAPS
+[behavior mod-morph:1]
+normal=key:BSPC
+morph=key:DEL
+mods=LSHFT
+[combo 3]
+name=Esc
+positions=0,1
+binding=key:ESC
+[keymap 2]
+name=Sym
+30=Runtime Macro:0
+";
+    // The simulated keyboard has no macro behavior.
+    let file = file.replace("Runtime Macro:0", "key:ESC");
+    apply(&mut keyboard, &[], &file).unwrap();
+    keyboard.applied = 0;
+    keyboard.keymap.set.clear();
+    keyboard.keymap.saves = 0;
+    keyboard
+}
+
+#[test]
+fn applies_an_exported_file_without_sending_anything() {
+    let mut keyboard = filled_keyboard();
+    let file = export(&mut keyboard, &[]).unwrap();
+    assert!(file.contains("\nstep=text:  a b \n"));
+    assert!(file.contains("[unused]\ncombo=0,1,2,4,5,6,7\nmacro=2,3,4,5,6,7\nmod-morph=0,2,"));
+    assert_eq!(apply(&mut keyboard, &[], &file), Ok(()));
+    // Editors may change the line ends and add a mark at the start.
+    let windows = format!("\u{feff}{}", file.replace('\n', "\r\n"));
+    assert_eq!(apply(&mut keyboard, &[], &windows), Ok(()));
+    assert_eq!((keyboard.applied, keyboard.keymap.saves), (0, 0));
+}
+
+#[test]
+fn restores_every_kind_of_setting() {
+    let mut keyboard = filled_keyboard();
+    let before = export(&mut keyboard, &[]).unwrap();
+    let changes = "\
+[macro 0]
+step=delay:1
+[macro 5]
+name=New
+text:x
+[macro defaults]
+tap_ms=40
+[behavior Mod-Tap]
+tapping_term_ms=180
+[behavior tap-dance:2]
+name=TD
+[behavior tap-dance:3]
+bindings=key:A
+[combo 0]
+positions=2,3
+binding=key:A
+[combo 3]
+timeout_ms=40
+[combo defaults]
+slow_release=true
+[keymap 0]
+name=Zero
+3=key:A
+39=key:B
+[keymap 6]
+0=key:C
+[trackball]
+trackball.sensitivity=3/2
+[display]
+auto_off_seconds=99
+[sensor]
+cpi=1200
+";
+    assert_eq!(apply(&mut keyboard, &["--dry-run"], changes), Ok(()));
+    assert_eq!(export(&mut keyboard, &[]).unwrap(), before);
+    assert_eq!((keyboard.applied, keyboard.keymap.saves), (0, 0));
+
+    assert_eq!(apply(&mut keyboard, &[], changes), Ok(()));
+    let after = export(&mut keyboard, &[]).unwrap();
+    for line in changes.lines().filter(|line| *line != "text:x") {
+        let line = line.replace("3/2", "1.5");
+        assert!(after.lines().any(|it| it == line), "{line}");
+    }
+    // What the file leaves out stays.
+    assert_eq!(keyboard.macros.slots[0].name, "A");
+    assert_eq!(keyboard.macros.slots[1].name, "B");
+    assert_eq!(keyboard.combos.slots[3].name, "Esc");
+    assert_eq!(keyboard.keymap.set, [3, 39, 0]);
+
+    assert_eq!(apply(&mut keyboard, &[], &before), Ok(()));
+    assert_eq!(export(&mut keyboard, &[]).unwrap(), before);
+    assert!(keyboard.macros.slots[5].name.is_empty());
+}
+
+#[test]
+fn a_section_takes_precedence_over_an_unused_slot() {
+    let mut keyboard = filled_keyboard();
+    let file = "[unused]\ncombo=3,4\nmacro=0\n[combo 3]\nname=X\n";
+    assert_eq!(apply(&mut keyboard, &[], file), Ok(()));
+    assert_eq!(keyboard.combos.slots[3].name, "X");
+    assert!(keyboard.macros.slots[0].name.is_empty());
+    assert_eq!(keyboard.applied, 2);
+}
+
+#[test]
+fn reports_all_mistakes_in_a_file_with_their_lines() {
+    let mut keyboard = filled_keyboard();
+    let fails = |keyboard: &mut Keyboard, file: &str, expected: &[&str]| {
+        let (kind, message) = apply(keyboard, &[], file).unwrap_err();
+        assert_eq!(kind, Kind::Usage, "{message}");
+        for expected in expected {
+            assert!(message.contains(expected), "{expected} in {message}");
+        }
+        let lines = message.lines().count() - 1;
+        assert_eq!(lines, expected.len(), "{message}");
+        assert_eq!((keyboard.applied, keyboard.keymap.saves), (0, 0));
+    };
+    // Found without the keyboard.
+    fails(
+        &mut keyboard,
+        "a=1\nb=2\n[combo 0]\ntimeout_ms=x\nfoo=1\n[foo]\nbar=1\n[combo 0]\n[sensor]\ncpi=1\ncpi=2\n",
+        &[
+            "1行目",
+            "4行目 [combo 0]",
+            "5行目 [combo 0]",
+            "6行目 [foo]",
+            "8行目 [combo 0]",
+            "9行目 [sensor]",
+        ],
+    );
+    fails(
+        &mut keyboard,
+        "[unused]\nkeymap=1\nmacro=a\n",
+        &["2行目", "3行目"],
+    );
+    fails(&mut keyboard, "[combo 0\n", &["1行目"]);
+    // Found with it.
+    fails(
+        &mut keyboard,
+        "\
+[combo 1]
+name=x
+[combo 3]
+binding=Foo
+positions=0,40
+[combo 99]
+[keymap 0]
+1=key:NOPE
+40=key:A
+[keymap 9]
+[trackball]
+trackball.scroll_layers=20
+[unused]
+combo=98
+[macro 1]
+name=A
+",
+        &[
+            "1行目 [combo 1]",
+            "4行目",
+            "5行目",
+            "6行目 [combo 99]",
+            "8行目",
+            "9行目",
+            "10行目 [keymap 9]",
+            "12行目",
+            "14行目 [unused]",
+            "15行目 [macro 1]",
+        ],
+    );
+    fails(&mut keyboard, "[macro 1]\nname=A\n", &["1行目 [macro 1]"]);
+    fails(
+        &mut keyboard,
+        "[behavior Mod-Tap]\n[behavior #3]\n",
+        &["2行目"],
+    );
+    for empty in ["", "# only a comment\n\n"] {
+        assert_eq!(apply(&mut keyboard, &[], empty).unwrap_err().0, Kind::Usage);
+    }
+}
+
+#[test]
+fn keeps_values_that_cannot_be_read_back() {
+    let mut keyboard = filled_keyboard();
+    // The firmware no longer has this behavior.
+    keyboard.keymap.layers[0].bindings[5].behavior_id = 77;
+    keyboard.keymap.stored = keyboard.keymap.layers.clone();
+    let file = export(&mut keyboard, &[crate::file::Kind::Keymap]).unwrap();
+    assert!(file.contains("\n5=#77\n"));
+    assert_eq!(apply(&mut keyboard, &[], &file), Ok(()));
+    let moved = file.replace("\n6=Transparent\n", "\n6=#77\n");
+    assert_eq!(
+        apply(&mut keyboard, &[], &moved).unwrap_err().0,
+        Kind::Usage
+    );
+    assert_eq!(keyboard.keymap.saves, 0);
+}
+
+#[test]
+fn stops_at_the_first_failure_and_goes_on_when_run_again() {
+    let mut keyboard = filled_keyboard();
+    let file = "[sensor]\ncpi=800\n[combo 3]\nname=X\n[keymap 0]\nname=N\n1=key:A\n2=key:B\n";
+    keyboard.keymap.save_only = Some(1);
+    let (kind, message) = apply(&mut keyboard, &[], file).unwrap_err();
+    assert_eq!(kind, Kind::Unknown);
+    assert!(
+        message.contains("\n保存済み: [sensor]、[combo 3]\n"),
+        "{message}"
+    );
+    assert!(message.contains("\n未実行: [keymap 0] name\n"), "{message}");
+    assert_eq!(keyboard.keymap.layers[0].name, "L0");
+
+    let applied = keyboard.applied;
+    keyboard.keymap.save_only = None;
+    keyboard.keymap.set.clear();
+    assert_eq!(apply(&mut keyboard, &[], file), Ok(()));
+    assert_eq!(keyboard.keymap.set, [2]);
+    assert_eq!(keyboard.keymap.layers[0].name, "N");
+    assert_eq!(keyboard.applied, applied);
+
+    // Nothing was stored, so the kind of the failure is known.
+    keyboard.sensor.fail_with = Some(ps::ErrorCode::StorageFailed);
+    let file = "[combo 3]\nname=Y\n[sensor]\ncpi=1000\n";
+    let (kind, message) = apply(&mut keyboard, &[], file).unwrap_err();
+    assert_eq!(kind, Kind::Failed);
+    assert!(
+        message.contains("\n保存済み: なし\n未実行: [combo 3]"),
+        "{message}"
+    );
+    assert_eq!(keyboard.combos.slots[3].name, "X");
+}
+
+#[test]
+fn applies_over_unsaved_changes_only_when_told_to() {
+    let mut keyboard = filled_keyboard();
+    keyboard.combos.stage(3, "Staged");
+    // Even if the unsaved value is the wanted one, as it would be lost in a restart.
+    for file in ["[combo 3]\nname=Staged\n", "[combo 3]\nname=Z\n"] {
+        assert_eq!(
+            apply(&mut keyboard, &[], file).unwrap_err().0,
+            Kind::Conflict
+        );
+        assert_eq!(
+            apply(&mut keyboard, &["--dry-run"], file).unwrap_err().0,
+            Kind::Conflict
+        );
+    }
+    // Settings that the file does not name do not matter.
+    assert_eq!(
+        apply(
+            &mut keyboard,
+            &[],
+            "[combo 0]\npositions=1,2\nbinding=key:A\n"
+        ),
+        Ok(())
+    );
+
+    let file = "[combo 3]\nname=Staged\n";
+    assert_eq!(
+        apply(&mut keyboard, &["--dry-run", "--discard-unsaved"], file),
+        Ok(())
+    );
+    assert!(keyboard.combos.slots[3].unsaved);
+    assert_eq!(apply(&mut keyboard, &["--discard-unsaved"], file), Ok(()));
+    let combo = &keyboard.combos.slots[3];
+    assert_eq!((combo.name.as_str(), combo.unsaved), ("Staged", false));
+
+    keyboard.keymap.layers[1].bindings[0].behavior_id = KEY_PRESS as i32;
+    keyboard.keymap.unsaved = true;
+    let file = "[keymap 0]\n0=key:A\n";
+    assert_eq!(
+        apply(&mut keyboard, &[], file).unwrap_err().0,
+        Kind::Conflict
+    );
+    assert_eq!(apply(&mut keyboard, &["--discard-unsaved"], file), Ok(()));
+    assert_eq!(
+        keyboard.keymap.stored[1].bindings[0].behavior_id,
+        TRANSPARENT as i32
+    );
+}
+
+#[test]
+fn does_not_apply_or_export_while_locked() {
+    let mut keyboard = filled_keyboard();
+    keyboard.locked = true;
+    let file = "[combo 3]\nname=Z\n";
+    assert_eq!(apply(&mut keyboard, &[], file).unwrap_err().0, Kind::Locked);
+    assert_eq!(
+        apply(&mut keyboard, &["--dry-run"], file).unwrap_err().0,
+        Kind::Locked
+    );
+    assert!(export(&mut keyboard, &[crate::file::Kind::Trackball]).is_ok());
+}
+
+#[test]
+fn exports_nothing_when_a_half_is_missing() {
+    use crate::file::Kind::{Combo, Display};
+    let mut keyboard = filled_keyboard();
+    keyboard.sensor.connected = false;
+    assert_eq!(export(&mut keyboard, &[]), Err(Kind::Failed));
+    let file = export(&mut keyboard, &[Display, Combo, Combo]).unwrap();
+    assert!(file.starts_with("[combo 3]\n"));
+    assert_eq!(file.matches("[combo defaults]").count(), 1);
+    assert!(!file.contains("macro="));
+    let (kind, _) =
+        apply(&mut keyboard, &[], "[combo 3]\nname=Z\n[sensor]\ncpi=800\n").unwrap_err();
+    assert_eq!(kind, Kind::Failed);
+    assert_eq!(keyboard.applied, 0);
+}
+
+#[test]
+fn orders_macros_so_that_names_and_memory_suffice() {
+    use crate::macros::{Change, Planned, order, parse, plan};
+    let catalog = {
+        let mut keyboard = Keyboard::new();
+        let mut session = Session::open(&mut keyboard).unwrap();
+        crate::behavior::Catalog::read(&mut session).unwrap()
+    };
+    let detail = |slot, name: &str, encoded_size| mb::MacroDetail {
+        slot,
+        name: name.into(),
+        encoded_size,
+        ..Default::default()
+    };
+    let change = |before: &mb::MacroDetail, settings: &[String]| {
+        let wanted = parse(settings, false).unwrap();
+        let plan = plan(&catalog, before, &Change::Set(&wanted)).unwrap();
+        Planned {
+            before: before.clone(),
+            plan,
+        }
+    };
+    let text = |length| format!("text:{}", "a".repeat(length));
+    let (a, b) = (detail(0, "A", 20), detail(1, "B", 60));
+    let list = mb::ListMacrosResponse {
+        macros: [&a, &b]
+            .map(|it| mb::MacroSummary {
+                slot: it.slot,
+                name: it.name.clone(),
+                encoded_size: it.encoded_size,
+                ..Default::default()
+            })
+            .to_vec(),
+        max_macro_bytes: 256,
+        max_name_length: 24,
+    };
+    // Full: two names, the steps and 7 bytes each.
+    let settings = mb::MacroGlobalSettings {
+        pool_bytes_used: 96,
+        pool_bytes_total: 96,
+        ..Default::default()
+    };
+    let slots = |changes: Vec<Planned>| {
+        order(&settings, &list, changes)
+            .map(|it| it.iter().map(|it| it.before.slot).collect::<Vec<_>>())
+            .map_err(|(slot, _)| slot)
+    };
+    // The second has to shrink before the first can grow.
+    assert_eq!(
+        slots(vec![change(&a, &[text(50)]), change(&b, &[text(10)])]),
+        Ok(vec![1, 0])
+    );
+    assert_eq!(slots(vec![change(&a, &[text(50)])]), Err(0));
+    // A name has to be free before it can be used.
+    let name = |name: &str| [format!("name={name}")];
+    assert_eq!(
+        slots(vec![change(&a, &name("B")), change(&b, &name("C"))]),
+        Ok(vec![1, 0])
+    );
+    assert!(slots(vec![change(&a, &name("B")), change(&b, &name("A"))]).is_err());
+    assert!(slots(vec![change(&a, &name("C")), change(&b, &name("C"))]).is_err());
+    let delete = Planned {
+        before: b.clone(),
+        plan: plan(&catalog, &b, &Change::Delete).unwrap(),
+    };
+    assert_eq!(slots(vec![change(&a, &name("B")), delete]), Ok(vec![1, 0]));
+}
+
+#[test]
+fn puts_back_a_key_that_was_built_without_its_page() {
+    let mut keyboard = Keyboard::new();
+    // `LS(0x87)` in the keymap, which the keyboard refuses from a client.
+    let built = km::BehaviorBinding {
+        behavior_id: KEY_PRESS as i32,
+        param1: 0x0200_0087,
+        param2: 0,
+    };
+    keyboard.keymap.layers[3].bindings[20] = built;
+    keyboard.keymap.stored = keyboard.keymap.layers.clone();
+    let file = export(&mut keyboard, &[crate::file::Kind::Keymap]).unwrap();
+    assert!(file.contains("\n20=key:0x2000087\n"));
+    assert_eq!(apply(&mut keyboard, &[], &file), Ok(()));
+    assert_eq!(keyboard.keymap.saves, 0);
+
+    assert_eq!(apply(&mut keyboard, &[], "[keymap 3]\n20=key:A\n"), Ok(()));
+    assert_eq!(apply(&mut keyboard, &[], &file), Ok(()));
+    let now = keyboard.keymap.stored[3].bindings[20];
+    assert_eq!(now.param1, 0x0207_0087);
+    // The same key, so there is nothing left to change.
+    let saves = keyboard.keymap.saves;
+    assert_eq!(apply(&mut keyboard, &[], &file), Ok(()));
+    assert_eq!(keyboard.keymap.saves, saves);
+}
+
+#[test]
+fn does_not_overwrite_what_another_client_changes_meanwhile() {
+    for file in ["[keymap 0]\n0=key:A\n", "[keymap 0]\nname=Mine\n"] {
+        let mut keyboard = Keyboard::new();
+        // The plan reads the keymap twice.
+        keyboard.keymap.change_after = Some(2);
+        let (kind, message) = apply(&mut keyboard, &[], file).unwrap_err();
+        assert_eq!(kind, Kind::Conflict, "{message}");
+        assert_eq!(keyboard.keymap.layers[0].name, "Other");
+        assert_eq!(keyboard.keymap.saves, 0);
     }
 }

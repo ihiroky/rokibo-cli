@@ -38,7 +38,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Kind::HoldTap => "hold-tap",
             Kind::ModMorph => "mod-morph",
@@ -436,7 +436,7 @@ impl Catalog {
                 .any(|set| set.behavior_id == id)
     }
 
-    fn definition_set(&self, kind: Kind) -> Option<&pb::DefinitionSet> {
+    pub fn definition_set(&self, kind: Kind) -> Option<&pb::DefinitionSet> {
         self.list
             .definition_sets
             .iter()
@@ -561,13 +561,14 @@ fn ambiguous(name: &str, ids: &[u32]) -> String {
 }
 
 /// One hold-tap, tap dance or mod-morph.
+#[derive(Clone)]
 pub struct Entry {
     target: Target,
     state: pb::Behavior,
 }
 
 impl Entry {
-    fn defined(&self) -> bool {
+    pub fn defined(&self) -> bool {
         self.rules().is_some()
     }
 
@@ -669,8 +670,25 @@ impl Entry {
             .collect()
     }
 
-    pub fn target(&self) -> String {
-        self.target.to_string()
+    /// What the keyboard calls it, whichever way the user wrote the target.
+    pub fn id(&self) -> (u32, u32) {
+        (self.state.behavior_id, self.state.definition_id)
+    }
+
+    /// The entry after `store`, unless it is reset.
+    pub fn planned(&self, apply: &pb::ApplyRequest) -> Self {
+        let mut after = self.clone();
+        if apply.rules.is_some() {
+            after.state.rules = apply.rules.clone();
+        }
+        if let Some(name) = &apply.name {
+            after.state.name = name.clone();
+        }
+        after
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
     }
 
     pub fn name(&self) -> &str {
@@ -753,7 +771,11 @@ pub fn all<P: Port>(session: &mut Session<P>, catalog: &Catalog) -> Result<Vec<E
 }
 
 /// Also returns a tap dance or mod-morph without a definition.
-fn find<P: Port>(session: &mut Session<P>, catalog: &Catalog, target: &Target) -> Result<Entry> {
+pub fn find<P: Port>(
+    session: &mut Session<P>,
+    catalog: &Catalog,
+    target: &Target,
+) -> Result<Entry> {
     let text = match target {
         Target::Definition(kind, id) => {
             let set = catalog.definition_set(*kind).ok_or_else(|| {
@@ -826,6 +848,21 @@ pub enum Change<'a> {
     Reset,
 }
 
+pub fn discard<P: Port>(session: &mut Session<P>) -> Result<()> {
+    request(session, RequestType::Discard(pb::DiscardRequest {}))?;
+    eprintln!("保存していない変更を破棄しました。");
+    Ok(())
+}
+
+pub fn require_api(catalog: &Catalog) -> Result<()> {
+    if catalog.list.api_version == 0 {
+        return Err(Error::failed(
+            "このファームウェアでは、CLI からキー動作を変更できません。ファームウェアを更新してください。",
+        ));
+    }
+    Ok(())
+}
+
 /// Changes and stores one behavior, or nothing.
 pub fn change<P: Port>(
     session: &mut Session<P>,
@@ -834,21 +871,24 @@ pub fn change<P: Port>(
     change: &Change,
     discard_unsaved: bool,
 ) -> Result<Entry> {
-    if catalog.list.api_version == 0 {
-        return Err(Error::failed(
-            "このファームウェアでは、CLI からキー動作を変更できません。ファームウェアを更新してください。",
-        ));
-    }
+    require_api(catalog)?;
     let mut entry = find(session, catalog, target)?;
     // Report mistakes before discarding anything.
     let mut apply = plan(catalog, &entry, change)?;
     if entry.state.unsaved && discard_unsaved {
-        request(session, RequestType::Discard(pb::DiscardRequest {}))?;
-        eprintln!("保存していない変更を破棄しました。");
+        discard(session)?;
         entry = find(session, catalog, target)?;
         apply = plan(catalog, &entry, change)?;
     }
+    store(session, entry, apply)
+}
 
+/// Stores what `plan` returned for `entry`, or nothing.
+pub fn store<P: Port>(
+    session: &mut Session<P>,
+    entry: Entry,
+    apply: pb::ApplyRequest,
+) -> Result<Entry> {
     let error = match behavior(session, RequestType::Apply(apply.clone())) {
         Ok(state) => return Ok(Entry { state, ..entry }),
         Err(error) if error.kind == ErrorKind::Timeout => error,
@@ -883,7 +923,7 @@ pub fn change<P: Port>(
     }
 }
 
-fn plan(catalog: &Catalog, entry: &Entry, change: &Change) -> Result<pb::ApplyRequest> {
+pub fn plan(catalog: &Catalog, entry: &Entry, change: &Change) -> Result<pb::ApplyRequest> {
     let mut apply = pb::ApplyRequest {
         behavior_id: entry.state.behavior_id,
         definition_id: entry.state.definition_id,
