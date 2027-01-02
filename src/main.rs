@@ -7,6 +7,7 @@ mod keys;
 mod local;
 mod macros;
 mod proto;
+mod reset;
 mod sensor;
 mod session;
 mod stdin;
@@ -46,7 +47,8 @@ const RELEASE_TIME: Duration = Duration::from_secs(1);
   rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS
   rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC
   rokibo macro add 0 name=挨拶 text:Hello tap:key:ENTER
-  rokibo bluetooth select 0"
+  rokibo bluetooth select 0
+  rokibo reset --yes"
 )]
 struct Cli {
     /// シリアルポート。省略すると接続中の Rokibo を探します
@@ -95,6 +97,20 @@ enum Command {
     /// Bluetooth のプロファイルと、入力の出力優先順位を参照・変更します。参照はロック中でも使えます
     #[command(subcommand)]
     Bluetooth(BluetoothCommand),
+    /// すべての設定を初期値に戻します。元に戻せません。ロックの解除が必要です
+    ///
+    /// キーマップ、キー動作、コンボ、マクロ、トラックボール、センサー、ディスプレイ、タッチパッドの設定と、ほかのアプリの保存していない変更を消します。
+    ///
+    /// Bluetooth のペアリングと名前は残ります。
+    ///
+    /// ドングルから実行するときは、右側の電源を入れておきます。
+    Reset {
+        /// 初期化を実行します。付けなければ、何も変更せずに終わります
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
 }
 
 impl Command {
@@ -675,6 +691,7 @@ fn run(cli: &mut Cli) -> Result<()> {
         Command::Combo(command) => combo(&mut session, command, cli.json),
         Command::Macro(command) => macros(&mut session, command, cli.json),
         Command::Bluetooth(command) => bluetooth(&mut session, command, cli.json),
+        Command::Reset { yes, unlock } => reset(&mut session, *yes, unlock),
     }
 }
 
@@ -1258,6 +1275,20 @@ fn bluetooth<P: Port>(
     } else {
         println!("{}", bluetooth::to_text(&changed));
     }
+    Ok(())
+}
+
+fn reset<P: Port>(session: &mut Session<P>, yes: bool, unlock: &Unlock) -> Result<()> {
+    if !yes {
+        return Err(Error::usage(
+            "キーマップ、キー動作、コンボ、マクロ、トラックボール、センサー、ディスプレイ、タッチパッドの設定をすべて初期値に戻します。元に戻せません。実行するには --yes を付けてください。何も変更していません。",
+        ));
+    }
+    reset::check(session)?;
+    unlock_and_release(session, unlock)?;
+    eprintln!("初期化しています。1分ほどかかることがあります。USB を抜かないでください。");
+    reset::reset(session)?;
+    eprintln!("すべての設定を初期化しました。");
     Ok(())
 }
 
