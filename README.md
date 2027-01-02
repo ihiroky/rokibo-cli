@@ -1,7 +1,7 @@
 # rokibo
 
 Rokibo の設定を、USB 接続したコマンドラインから参照・変更します。
-現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）です。
+現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）、コンボです。
 
 ## インストール
 
@@ -23,7 +23,7 @@ rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=5,6
 rokibo set --wait-unlock trackball.scroll_scale=3/2
 ```
 
-- トラックボール、ディスプレイ、タッチパッドの参照は Studio がロックされていても使えます。変更と、センサーとキー動作の参照・変更にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
+- トラックボール、ディスプレイ、タッチパッド、コンボの共通設定の参照は Studio がロックされていても使えます。変更と、センサー、キー動作、各コンボの参照にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
 - 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。
 - ほかのアプリの保存していない変更が機器に残っていると、`set` は何も変更せずに終わります。`--discard-unsaved` を付けると、残っている変更を破棄してから保存します。
 - `get` の出力は、そのまま `set` の引数に使えます。
@@ -85,6 +85,27 @@ rokibo behavior reset tap-dance:0
 - `--discard-unsaved` は、すべてのキー動作の保存していない変更を破棄します。
 
 設定の一覧は `rokibo behavior set --help` にあります。キー動作の変更には、[zmk-config-rokibo_rev2#47](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/47) 以降のファームウェアが必要です。
+
+### コンボ
+
+```sh
+rokibo combo list
+rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC
+rokibo combo set 0 layers=1,2 timeout_ms=40
+rokibo combo set 0 enabled=false
+rokibo combo delete 0
+rokibo combo defaults get
+rokibo combo defaults set timeout_ms=60
+```
+
+- コンボは番号で指定します。番号とキーの位置は0から始まるので、Studio の表示より1小さい値になります。
+- `binding` の書き方はキー動作と同じです。`"Runtime Tap Dance:0"` のように、作ったキー動作も指定できます。
+- 1回のコマンドで変えるのは1件です。書いた設定をまとめて保存し、書かなかった設定は変えません。
+- `add` は空いている番号にだけ作成します。
+- `timeout_ms`、`require_prior_idle_ms` が0、`slow_release` が `default` のコンボは、`combo defaults` の共通設定に従います。
+- `--discard-unsaved` は、すべてのコンボと共通設定の保存していない変更を破棄します。
+
+設定の一覧は `rokibo combo set --help` と `rokibo combo defaults set --help` にあります。[zmk-config-rokibo_rev2#50](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/50) 以降のファームウェアが必要です。
 
 ### 終了コード
 

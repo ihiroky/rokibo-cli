@@ -41,3 +41,7 @@ pub mod virtual_touchpad {
 pub mod pmw3610 {
     include!(concat!(env!("OUT_DIR"), "/cormoran.pmw3610.rs"));
 }
+
+pub mod runtime_combo {
+    include!(concat!(env!("OUT_DIR"), "/cormoran.runtime_combo.rs"));
+}

@@ -127,8 +127,8 @@ impl fmt::Display for Target {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assignment {
-    key: String,
-    value: String,
+    pub key: String,
+    pub value: String,
 }
 
 impl FromStr for Assignment {
@@ -246,7 +246,7 @@ fn parse_flavor(text: &str) -> Parsed<pb::Flavor> {
         })
 }
 
-fn parse_bool(text: &str) -> Parsed<bool> {
+pub fn parse_bool(text: &str) -> Parsed<bool> {
     text.parse()
         .map_err(|_| "true か false を指定してください。".to_owned())
 }
@@ -342,8 +342,19 @@ impl Catalog {
         }
     }
 
-    /// Reads `key:<key>` or `<behavior>[:<parameter>[:<parameter>]]`.
+    /// Reads a binding for use inside another behavior.
     fn parse_binding(&self, text: &str) -> Parsed<pb::Binding> {
+        let binding = self.parse_any_binding(text)?;
+        if self.is_runtime(binding.behavior_id) {
+            return Err(format!(
+                "{text} は割り当てられません。Hold-Tap、Tap Dance、Mod-Morph の中では使えない動作です。"
+            ));
+        }
+        Ok(binding)
+    }
+
+    /// Reads `key:<key>` or `<behavior>[:<parameter>[:<parameter>]]`.
+    pub fn parse_any_binding(&self, text: &str) -> Parsed<pb::Binding> {
         let text = text.trim();
         let (behavior_id, params) = match text.strip_prefix("key:") {
             Some(key) => (self.behavior_id(KEY_PRESS)?, Some(key)),
@@ -354,11 +365,6 @@ impl Catalog {
                 (self.behavior_id(name)?, params)
             }
         };
-        if self.is_runtime(behavior_id) {
-            return Err(format!(
-                "{text} は割り当てられません。Hold-Tap、Tap Dance、Mod-Morph の中では使えない動作です。"
-            ));
-        }
         let takes_key = self.details[&behavior_id].takes_key;
         let params: Vec<_> = params.map_or_else(Vec::new, |params| params.split(':').collect());
         if params.len() > 2 {
@@ -380,7 +386,7 @@ impl Catalog {
         })
     }
 
-    fn format_binding(&self, binding: &pb::Binding) -> String {
+    pub fn format_binding(&self, binding: &pb::Binding) -> String {
         let id = binding.behavior_id;
         let takes_key = self.details.get(&id).map_or([false; 2], |it| it.takes_key);
         let param = |index: usize, value: u32| {
