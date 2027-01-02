@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use prost::Message;
 
 use crate::error::{Error, Kind, Result};
-use crate::proto::zmk::{behaviors, core, custom, meta, studio};
+use crate::proto::zmk::{behaviors, core, custom, keymap, meta, studio};
 use studio::request::Subsystem as Request;
 use studio::request_response::Subsystem as Response;
 
@@ -205,6 +205,19 @@ impl<P: Port> Session<P> {
             request_type: Some(request_type),
         }))? {
             Response::Behaviors(response) => response.response_type.ok_or_else(unexpected),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Needs an unlocked keyboard.
+    pub fn keymap(
+        &mut self,
+        request_type: keymap::request::RequestType,
+    ) -> Result<keymap::response::ResponseType> {
+        match self.request(Request::Keymap(keymap::Request {
+            request_type: Some(request_type),
+        }))? {
+            Response::Keymap(response) => response.response_type.ok_or_else(unexpected),
             _ => Err(unexpected()),
         }
     }

@@ -2,6 +2,7 @@ mod behavior;
 mod bluetooth;
 mod combo;
 mod error;
+mod keymap;
 mod keys;
 mod local;
 mod macros;
@@ -24,6 +25,7 @@ use session::{Port, Session};
 use trackball::{Assignment, Key};
 
 const PRODUCT: &str = "rokibo";
+const RELEASE_TIME: Duration = Duration::from_secs(1);
 
 /// Rokibo の設定を USB 経由で参照・変更します。
 #[derive(Parser)]
@@ -39,6 +41,7 @@ const PRODUCT: &str = "rokibo";
   rokibo sensor set cpi=1200
   rokibo display set auto_off_seconds=30
   rokibo touchpad set scroll_scale_percent=300
+  rokibo keymap set 0 30=key:ESC
   rokibo behavior list
   rokibo behavior add tap-dance:0 name=Esc/Caps bindings=key:ESC,key:CAPS
   rokibo combo add 0 name=Esc positions=0,1 binding=key:ESC
@@ -77,6 +80,9 @@ enum Command {
     /// ボールで行うスクロール、ズーム、スワイプの設定を参照・変更します。参照はロック中でも使えます
     #[command(subcommand)]
     Touchpad(TouchpadCommand),
+    /// キーの割り当てとレイヤー名を参照・変更します。ロックの解除が必要です
+    #[command(subcommand)]
+    Keymap(KeymapCommand),
     /// キー動作（Hold-Tap、Tap Dance、Mod-Morph）を参照・変更します。ロックの解除が必要です
     #[command(subcommand)]
     Behavior(BehaviorCommand),
@@ -93,15 +99,92 @@ enum Command {
 
 impl Command {
     /// The settings in which `-` stands for the standard input, and the names of those that take
-    /// one value.
-    fn expandable(&mut self) -> Option<(&mut Vec<String>, &'static [&'static str])> {
+    /// one value, or `None` if all do.
+    fn expandable(&mut self) -> Option<(&mut Vec<String>, Option<&'static [&'static str]>)> {
         match self {
             Command::Macro(MacroCommand::Add(args) | MacroCommand::Set(args)) => {
-                Some((&mut args.settings, &["name"]))
+                Some((&mut args.settings, Some(&["name"])))
             }
+            Command::Keymap(KeymapCommand::Set { settings, .. }) => Some((settings, None)),
             _ => None,
         }
     }
+}
+
+const KEYMAP_HELP: &str = "\
+LAYER はレイヤーの番号で、0から始まります。keymap list で確認できます。
+
+設定:
+  <位置>=<動作>   30=key:ESC のように、キーの位置と動作を指定します
+  -               その位置に、標準入力の各行を書いたものとして読みます。引用符は要りません。
+                  同じ位置が引数にもあれば、引数を使います
+位置（Studio の表示より1小さい値です）:
+   0  1  2  3  4          5  6  7  8  9
+  10 11 12 13 14         15 16 17 18 19
+  20 21 22 23 24         25 26 27 28 29
+  30 31 32 33 34 35   36 37       38 39
+動作:
+  key:ESC、key:LSHFT+N2         キー入力。ZMK のキー名で指定します
+  \"Momentary Layer:1\"         動作名と引数。引数は : で区切ります
+  \"Layer-Tap:2:BSPC\"、\"Mouse Key Press:MB1\"、\"Runtime Macro:0\"、Transparent など
+
+例:
+  rokibo keymap set 0 30=key:ESC 33=\"Layer-Tap:2:BSPC\"
+  rokibo keymap get 0 > base.txt
+  rokibo keymap set 0 - < base.txt";
+
+#[derive(Subcommand)]
+enum KeymapCommand {
+    /// レイヤーを、優先順位の低い順に一覧にします
+    List {
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// 1レイヤーの割り当てを 位置=動作 の形で表示します
+    #[command(after_help = KEYMAP_HELP)]
+    Get {
+        #[arg(value_name = "LAYER")]
+        layer: u32,
+        /// 表示するキーの位置。省略するとすべて表示します
+        #[arg(value_name = "POSITION")]
+        positions: Vec<u32>,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// 1レイヤーの割り当てを変更して保存します
+    ///
+    /// 保存の途中で失敗すると、一部のキーだけが変わることがあります。その場合は変わったキーを表示します。
+    #[command(after_help = KEYMAP_HELP)]
+    Set {
+        #[arg(value_name = "LAYER")]
+        layer: u32,
+        #[arg(value_name = "POSITION=BINDING", required = true)]
+        settings: Vec<String>,
+        #[command(flatten)]
+        unlock: Unlock,
+        #[command(flatten)]
+        discard: DiscardKeymap,
+    },
+    /// レイヤーの名前を変更して保存します
+    Rename {
+        #[arg(value_name = "LAYER")]
+        layer: u32,
+        /// UTF-8 で19バイト以内の名前
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[command(flatten)]
+        unlock: Unlock,
+        #[command(flatten)]
+        discard: DiscardKeymap,
+    },
+}
+
+#[derive(Args)]
+struct DiscardKeymap {
+    /// 保存していない変更が残っていたら、破棄してから変更します。
+    /// ほかのアプリで変えた、全レイヤーの割り当て、レイヤーの順序、物理配列が対象です
+    #[arg(long)]
+    discard_unsaved: bool,
 }
 
 const BLUETOOTH_HELP: &str = "\
@@ -587,6 +670,7 @@ fn run(cli: &mut Cli) -> Result<()> {
         Command::Display(DisplayCommand::Set(args)) => local_set(&mut session, args, cli.json),
         Command::Touchpad(TouchpadCommand::Get { keys }) => local_get(&mut session, keys, cli.json),
         Command::Touchpad(TouchpadCommand::Set(args)) => local_set(&mut session, args, cli.json),
+        Command::Keymap(command) => keymap(&mut session, command, cli.json),
         Command::Behavior(command) => behavior(&mut session, command, cli.json),
         Command::Combo(command) => combo(&mut session, command, cli.json),
         Command::Macro(command) => macros(&mut session, command, cli.json),
@@ -824,6 +908,100 @@ fn local_api<S: local::Settings, P: Port>(session: &mut Session<P>) -> Result<Op
         Err(error) if error.kind == Kind::Refused => Ok(Some(0)),
         Err(error) => Err(error),
     }
+}
+
+fn keymap<P: Port>(session: &mut Session<P>, command: &KeymapCommand, json: bool) -> Result<()> {
+    match command {
+        KeymapCommand::List { unlock } => {
+            require_unlock(session, unlock)?;
+            let keymap = keymap::read(session)?;
+            if json {
+                print_json(&keymap.layers.iter().map(keymap::layer_json).collect());
+            } else {
+                for layer in &keymap.layers {
+                    println!("{}", keymap::layer_text(layer));
+                }
+            }
+            note_unsaved_keymap(session)
+        }
+        KeymapCommand::Get {
+            layer,
+            positions,
+            unlock,
+        } => {
+            require_unlock(session, unlock)?;
+            let keymap = keymap::read(session)?;
+            let layer = keymap::layer(&keymap, *layer)?;
+            let keys = keymap::select(layer, positions)?;
+            let catalog = behavior::Catalog::read(session)?;
+            print_keys(layer, &keys, &catalog, json);
+            note_unsaved_keymap(session)
+        }
+        KeymapCommand::Set {
+            layer,
+            settings,
+            unlock,
+            discard,
+        } => {
+            let assignments = keymap::parse(settings)?;
+            unlock_and_release(session, unlock)?;
+            let catalog = behavior::Catalog::read(session)?;
+            let discard = discard.discard_unsaved;
+            let layer = keymap::set(session, &catalog, *layer, &assignments, discard)?;
+            let positions: Vec<_> = assignments.iter().map(|(position, _)| *position).collect();
+            let keys = keymap::select(&layer, &positions)?;
+            print_keys(&layer, &keys, &catalog, json);
+            Ok(())
+        }
+        KeymapCommand::Rename {
+            layer,
+            name,
+            unlock,
+            discard,
+        } => {
+            keymap::check_name(name)?;
+            require_unlock(session, unlock)?;
+            let layer = keymap::rename(session, *layer, name, discard.discard_unsaved)?;
+            if json {
+                print_json(&keymap::layer_json(&layer));
+            } else {
+                println!("{}", keymap::layer_text(&layer));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_keys(
+    layer: &proto::zmk::keymap::Layer,
+    keys: &[(u32, proto::zmk::keymap::BehaviorBinding)],
+    catalog: &behavior::Catalog,
+    json: bool,
+) {
+    if json {
+        print_json(&keymap::to_json(layer, keys, catalog));
+    } else {
+        print!("{}", keymap::to_text(keys, catalog));
+    }
+}
+
+fn note_unsaved_keymap<P: Port>(session: &mut Session<P>) -> Result<()> {
+    if keymap::unsaved(session)? {
+        eprintln!("注意: 保存していない変更を含みます。");
+    }
+    Ok(())
+}
+
+/// A key acts on its current binding when released, so changing the binding of a key that is
+/// held to unlock the keyboard could leave its layer on. Gives the user time to let go.
+fn unlock_and_release<P: Port>(session: &mut Session<P>, unlock: &Unlock) -> Result<()> {
+    let locked = unlock.wait_unlock.is_some() && session.locked()?;
+    require_unlock(session, unlock)?;
+    if locked {
+        eprintln!("ロックが解除されました。キーを離してください。");
+        std::thread::sleep(RELEASE_TIME);
+    }
+    Ok(())
 }
 
 fn behavior<P: Port>(

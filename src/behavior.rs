@@ -7,10 +7,12 @@ use std::str::FromStr;
 use serde_json::{Value as Json, json};
 
 use crate::error::{Error, Kind as ErrorKind, Result, device_error};
+use crate::keymap;
 use crate::keys;
 use crate::proto::runtime_behaviors as pb;
 use crate::proto::zmk::behaviors::{
-    BehaviorParameterValueDescription, behavior_parameter_value_description::ValueType,
+    BehaviorBindingParametersSet, BehaviorParameterValueDescription,
+    behavior_parameter_value_description::ValueType,
 };
 use crate::session::{Port, Session, unexpected};
 use pb::request::RequestType;
@@ -252,15 +254,53 @@ pub fn parse_bool(text: &str) -> Parsed<bool> {
 }
 
 /// A behavior as ZMK reports it. Reading this needs an unlocked keyboard.
+type Values = [BehaviorParameterValueDescription];
+
 struct Details {
     name: String,
-    takes_key: [bool; 2],
+    /// The combinations of parameters that the behavior takes.
+    sets: Vec<BehaviorBindingParametersSet>,
 }
 
-/// The behaviors of the connected keyboard.
+/// The behaviors and layers of the connected keyboard.
 pub struct Catalog {
     list: pb::ListBehaviorsResponse,
     details: BTreeMap<u32, Details>,
+    layers: Vec<u32>,
+}
+
+fn takes_key(values: &[&BehaviorParameterValueDescription]) -> bool {
+    values
+        .iter()
+        .any(|value| matches!(value.value_type, Some(ValueType::HidUsage(_))))
+}
+
+/// The value with this name. The same name may appear in several sets.
+fn constant(values: &[&BehaviorParameterValueDescription], name: &str) -> Option<u32> {
+    let mut found = values.iter().filter_map(|value| match value.value_type {
+        Some(ValueType::Constant(constant)) if value.name == name => Some(constant),
+        _ => None,
+    });
+    let first = found.next()?;
+    found.all(|constant| constant == first).then_some(first)
+}
+
+/// A name that `constant` reads back, and that does not look like another way to write a value.
+fn constant_name<'a>(
+    values: &[&'a BehaviorParameterValueDescription],
+    wanted: u32,
+) -> Option<&'a str> {
+    values
+        .iter()
+        .filter(|value| value.value_type == Some(ValueType::Constant(wanted)))
+        .map(|value| value.name.as_str())
+        .find(|name| {
+            !name.is_empty()
+                && !name.contains([',', ':'])
+                && name.trim() == *name
+                && keys::number(name).is_none()
+                && constant(values, name) == Some(wanted)
+        })
 }
 
 impl Catalog {
@@ -269,24 +309,122 @@ impl Catalog {
         let mut details = BTreeMap::new();
         for id in session.behavior_ids()? {
             let behavior = session.behavior_details(id)?;
-            let is_key = |values: &[BehaviorParameterValueDescription]| {
-                values
-                    .iter()
-                    .any(|value| matches!(value.value_type, Some(ValueType::HidUsage(_))))
-            };
-            let takes_key = [
-                behavior.metadata.iter().any(|set| is_key(&set.param1)),
-                behavior.metadata.iter().any(|set| is_key(&set.param2)),
-            ];
             details.insert(
                 id,
                 Details {
                     name: behavior.display_name,
-                    takes_key,
+                    sets: behavior.metadata,
                 },
             );
         }
-        Ok(Self { list, details })
+        let keymap = keymap::read(session)?;
+        Ok(Self {
+            list,
+            details,
+            layers: keymap.layers.iter().map(|layer| layer.id).collect(),
+        })
+    }
+
+    /// Checks a parameter the way ZMK does, except that the layer has to exist.
+    fn accepts(&self, values: &Values, param: u32) -> bool {
+        if values.is_empty() {
+            return param == 0;
+        }
+        values.iter().any(|value| match &value.value_type {
+            Some(ValueType::Nil(_)) | None => param == 0,
+            Some(ValueType::Constant(constant)) => param == *constant,
+            Some(ValueType::Range(range)) => (range.min as u32..=range.max as u32).contains(&param),
+            Some(ValueType::HidUsage(_)) => param & 0xff_ffff != 0,
+            Some(ValueType::LayerId(_)) => self.layers.contains(&param),
+        })
+    }
+
+    /// What the first parameter may be.
+    fn first_values(&self, id: u32) -> Vec<&BehaviorParameterValueDescription> {
+        let sets = self.details.get(&id).map_or(&[][..], |it| &it.sets);
+        sets.iter().flat_map(|set| &set.param1).collect()
+    }
+
+    /// What the second parameter may be after this first one.
+    fn second_values(&self, id: u32, param1: u32) -> Vec<&BehaviorParameterValueDescription> {
+        let sets = self.details.get(&id).map_or(&[][..], |it| &it.sets);
+        sets.iter()
+            .filter(|set| self.accepts(&set.param1, param1))
+            .flat_map(|set| &set.param2)
+            .collect()
+    }
+
+    /// Reads one parameter of the binding `text`.
+    fn parse_param(
+        &self,
+        text: &str,
+        param: Option<&str>,
+        values: &[&BehaviorParameterValueDescription],
+    ) -> Parsed<u32> {
+        let accepted = |value: u32| match values {
+            [] => value == 0,
+            _ => values
+                .iter()
+                .any(|it| self.accepts(std::slice::from_ref(*it), value)),
+        };
+        let Some(param) = param else {
+            return if accepted(0) {
+                Ok(0)
+            } else if takes_key(values) {
+                Err(format!(
+                    "{text} にはキーの指定が必要です。key:ESC や Mod-Tap:LSHFT:A のように指定してください。"
+                ))
+            } else {
+                Err(format!(
+                    "{text} の引数が足りません。{}",
+                    self.choices(values)
+                ))
+            };
+        };
+        let value = match constant(values, param) {
+            Some(value) => value,
+            None if takes_key(values) => keys::parse(param)?,
+            None => keys::number(param).ok_or_else(|| {
+                format!(
+                    "{text} の引数 {param} は使えません。{}",
+                    self.choices(values)
+                )
+            })?,
+        };
+        if accepted(value) {
+            Ok(value)
+        } else {
+            Err(format!(
+                "{text} の引数 {param} は使えません。{}",
+                self.choices(values)
+            ))
+        }
+    }
+
+    /// Explains what a parameter may be.
+    fn choices(&self, values: &[&BehaviorParameterValueDescription]) -> String {
+        let mut choices: Vec<_> = values
+            .iter()
+            .filter_map(|value| match &value.value_type {
+                Some(ValueType::Constant(constant)) => Some(
+                    constant_name(values, *constant)
+                        .map_or_else(|| constant.to_string(), str::to_owned),
+                ),
+                Some(ValueType::Range(range)) => Some(format!("{}〜{}", range.min, range.max)),
+                Some(ValueType::LayerId(_)) => {
+                    let layers: Vec<_> = self.layers.iter().map(u32::to_string).collect();
+                    Some(format!("レイヤーの番号（{}）", layers.join("、")))
+                }
+                Some(ValueType::HidUsage(_)) => Some("キー名".to_owned()),
+                Some(ValueType::Nil(_)) | None => None,
+            })
+            .collect();
+        choices.dedup();
+        if choices.is_empty() {
+            "ここに引数は指定できません。".to_owned()
+        } else {
+            format!("指定できる値: {}", choices.join("、"))
+        }
     }
 
     fn is_runtime(&self, id: u32) -> bool {
@@ -365,45 +503,49 @@ impl Catalog {
                 (self.behavior_id(name)?, params)
             }
         };
-        let takes_key = self.details[&behavior_id].takes_key;
         let params: Vec<_> = params.map_or_else(Vec::new, |params| params.split(':').collect());
         if params.len() > 2 {
             return Err(format!("{text} の引数は2つまでです。"));
         }
-        let param = |index: usize| match params.get(index) {
-            Some(param) if takes_key[index] => keys::parse(param),
-            Some(param) => keys::number(param)
-                .ok_or_else(|| format!("{text} の引数 {param} は番号で指定してください。")),
-            None if takes_key[index] && index == 0 => Err(format!(
-                "{text} にはキーの指定が必要です。key:ESC のように指定してください。"
-            )),
-            None => Ok(0),
-        };
+        let param = |index: usize| params.get(index).copied();
+        let param1 = self.parse_param(text, param(0), &self.first_values(behavior_id))?;
+        let values = self.second_values(behavior_id, param1);
         Ok(pb::Binding {
             behavior_id,
-            param1: param(0)?,
-            param2: param(1)?,
+            param1,
+            param2: self.parse_param(text, param(1), &values)?,
         })
     }
 
+    /// Writes a binding so that `parse_any_binding` reads it back.
     pub fn format_binding(&self, binding: &pb::Binding) -> String {
         let id = binding.behavior_id;
-        let takes_key = self.details.get(&id).map_or([false; 2], |it| it.takes_key);
-        let param = |index: usize, value: u32| {
-            if takes_key[index] {
+        let param = |value: u32, values: &[&BehaviorParameterValueDescription]| {
+            if let Some(name) = constant_name(values, value) {
+                name.to_owned()
+            } else if takes_key(values) {
                 keys::format(value)
             } else {
                 value.to_string()
             }
         };
+        // Zero may mean something, such as the first layer.
+        let shown = |value: u32, values: &[&BehaviorParameterValueDescription]| {
+            value != 0
+                || values
+                    .iter()
+                    .any(|it| !matches!(it.value_type, Some(ValueType::Nil(_)) | None))
+        };
         let name = self.name(id);
-        let first = param(0, binding.param1);
-        if binding.param2 != 0 {
-            format!("{name}:{first}:{}", param(1, binding.param2))
+        let first = self.first_values(id);
+        let second = self.second_values(id, binding.param1);
+        let param1 = param(binding.param1, &first);
+        if shown(binding.param2, &second) {
+            format!("{name}:{param1}:{}", param(binding.param2, &second))
         } else if name == KEY_PRESS {
-            format!("key:{first}")
-        } else if binding.param1 != 0 || takes_key[0] {
-            format!("{name}:{first}")
+            format!("key:{param1}")
+        } else if shown(binding.param1, &first) {
+            format!("{name}:{param1}")
         } else {
             name
         }

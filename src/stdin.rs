@@ -5,9 +5,10 @@ use std::io::Read;
 use crate::error::{Error, Result};
 
 /// Replaces `-` with the lines of `input`, one argument each, without any quoting.
-/// A setting in `single` takes one value, so the line gives way to an argument that sets it too.
+/// A setting in `single`, or any setting without a list, takes one value, so the line gives way to
+/// an argument that sets it too.
 /// Does not touch `input` without a `-`, as a script may have left it open.
-pub fn expand(args: &mut Vec<String>, single: &[&str], mut input: impl Read) -> Result<()> {
+pub fn expand(args: &mut Vec<String>, single: Option<&[&str]>, mut input: impl Read) -> Result<()> {
     let Some(at) = args.iter().position(|arg| arg == "-") else {
         return Ok(());
     };
@@ -27,8 +28,13 @@ pub fn expand(args: &mut Vec<String>, single: &[&str], mut input: impl Read) -> 
     if lines.is_empty() {
         return Err(Error::usage("標準入力に設定がありません。"));
     }
-    for key in single {
-        let sets = |text: &String| text.split_once('=').is_some_and(|(name, _)| name == *key);
+    let key = |text: &String| text.split_once('=').map(|(name, _)| name.to_owned());
+    let single: Vec<_> = match single {
+        Some(single) => single.iter().map(|key| (*key).to_owned()).collect(),
+        None => args.iter().filter_map(key).collect(),
+    };
+    for single in single {
+        let sets = |text: &String| key(text).as_ref() == Some(&single);
         // Leave repeated lines for the command to refuse.
         if args.iter().any(sets) && lines.iter().filter(|line| sets(line)).count() == 1 {
             lines.retain(|line| !sets(line));
@@ -45,7 +51,7 @@ mod tests {
 
     fn expanded(args: &[&str], input: &[u8]) -> std::result::Result<Vec<String>, Kind> {
         let mut args = args.iter().map(|arg| (*arg).to_owned()).collect();
-        expand(&mut args, &["name"], input).map_err(|error| error.kind)?;
+        expand(&mut args, Some(&["name"]), input).map_err(|error| error.kind)?;
         Ok(args)
     }
 
@@ -74,6 +80,9 @@ mod tests {
             ["step=0", "step=1", "step=2"]
         );
         assert_eq!(expanded(&["name=b", "-"], b"name=a").unwrap(), ["name=b"]);
+        let mut all = vec!["-".to_owned(), "1=c".to_owned()];
+        expand(&mut all, None, &b"0=a\n1=b"[..]).unwrap();
+        assert_eq!(all, ["0=a", "1=c"]);
         // The command refuses these.
         let repeated = expanded(&["name=b", "-"], b"name=a\nname=c").unwrap();
         assert_eq!(repeated.len(), 3);
@@ -88,7 +97,7 @@ mod tests {
             }
         }
         let mut args = vec!["a=-".to_owned()];
-        expand(&mut args, &[], Untouchable).unwrap();
+        expand(&mut args, None, Untouchable).unwrap();
         assert_eq!(args, ["a=-"]);
     }
 }

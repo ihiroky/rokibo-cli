@@ -21,7 +21,7 @@ use crate::proto::runtime_combo as cb;
 use crate::proto::runtime_macro as mb;
 use crate::proto::trackball as pb;
 use crate::proto::virtual_touchpad as vt;
-use crate::proto::zmk::{behaviors, core, custom, meta, studio};
+use crate::proto::zmk::{behaviors, core, custom, keymap as km, meta, studio};
 use crate::sensor::SUBSYSTEM as SENSOR;
 use crate::session::{Deframer, Session, frame};
 use crate::{Cli, Command, SetArgs};
@@ -42,6 +42,9 @@ const SPARE: u32 = 4;
 const TAP_DANCE: u32 = 5;
 const MOD_MORPH: u32 = 6;
 const STICKY_KEY: u32 = 7;
+const TRANSPARENT: u32 = 8;
+const MOUSE: u32 = 9;
+const PROFILE: u32 = 10;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Lost {
@@ -69,6 +72,153 @@ struct Keyboard {
     combos: Combos,
     macros: Macros,
     bluetooth: Bluetooth,
+    keymap: Keymap,
+}
+
+/// The layers as they work now, and what is stored.
+struct Keymap {
+    layers: Vec<km::Layer>,
+    stored: Vec<km::Layer>,
+    /// Layers whose name was ever stored. A discard leaves the name of the others alone.
+    named: Vec<u32>,
+    unsaved: bool,
+    /// The positions set, in order.
+    set: Vec<i32>,
+    saves: u32,
+    /// Refuses this position.
+    refuse: Option<i32>,
+    /// Fails to save after this many keys.
+    save_only: Option<usize>,
+    /// Loses a kind of request or its response.
+    lost: Option<(&'static str, Lost)>,
+}
+
+impl Keymap {
+    fn new() -> Self {
+        let layers: Vec<_> = (0..7)
+            .map(|id| km::Layer {
+                id,
+                name: format!("L{id}"),
+                bindings: vec![
+                    km::BehaviorBinding {
+                        behavior_id: TRANSPARENT as i32,
+                        ..Default::default()
+                    };
+                    40
+                ],
+            })
+            .collect();
+        Self {
+            stored: layers.clone(),
+            layers,
+            named: vec![],
+            unsaved: false,
+            set: vec![],
+            saves: 0,
+            refuse: None,
+            save_only: None,
+            lost: None,
+        }
+    }
+
+    fn discard(&mut self) {
+        for (layer, stored) in self.layers.iter_mut().zip(&self.stored) {
+            layer.bindings = stored.bindings.clone();
+            if self.named.contains(&layer.id) {
+                layer.name = stored.name.clone();
+            }
+        }
+        self.unsaved = false;
+    }
+
+    /// Stores key by key and stops at the first failure.
+    fn save(&mut self) -> bool {
+        let mut left = self.save_only.unwrap_or(usize::MAX);
+        for (layer, stored) in self.layers.iter().zip(&mut self.stored) {
+            for (now, stored) in layer.bindings.iter().zip(&mut stored.bindings) {
+                if now != stored {
+                    if left == 0 {
+                        return false;
+                    }
+                    left -= 1;
+                    *stored = *now;
+                }
+            }
+        }
+        if left == 0 {
+            return false;
+        }
+        for (layer, stored) in self.layers.iter().zip(&mut self.stored) {
+            if layer.name != stored.name {
+                stored.name = layer.name.clone();
+                self.named.push(layer.id);
+            }
+        }
+        self.unsaved = false;
+        true
+    }
+
+    fn answer(&mut self, request: km::request::RequestType) -> Option<km::response::ResponseType> {
+        use km::{request::RequestType as Request, response::ResponseType as Response};
+        let kind = match &request {
+            Request::SetLayerBinding(_) => "set",
+            Request::SetLayerProps(_) => "name",
+            Request::SaveChanges(_) => "save",
+            Request::DiscardChanges(_) => "discard",
+            _ => "",
+        };
+        let lost = self.lost.filter(|(lost, _)| *lost == kind);
+        let lost = lost.map_or(Lost::Nothing, |(_, lost)| lost);
+        if lost == Lost::Request {
+            return None;
+        }
+        let response = match request {
+            Request::GetKeymap(_) => Response::GetKeymap(km::Keymap {
+                layers: self.layers.clone(),
+                available_layers: 0,
+                max_layer_name_length: 20,
+            }),
+            Request::CheckUnsavedChanges(_) => Response::CheckUnsavedChanges(self.unsaved),
+            Request::DiscardChanges(_) => {
+                self.discard();
+                Response::DiscardChanges(true)
+            }
+            Request::SetLayerBinding(set) => {
+                use km::SetLayerBindingResponse as Code;
+                let refused = self.refuse == Some(set.key_position);
+                if !refused {
+                    self.set.push(set.key_position);
+                    self.unsaved = true;
+                    self.layers[set.layer_id as usize].bindings[set.key_position as usize] =
+                        set.binding.unwrap();
+                }
+                Response::SetLayerBinding(if refused {
+                    Code::SetLayerBindingRespInvalidParameters.into()
+                } else {
+                    Code::SetLayerBindingRespOk.into()
+                })
+            }
+            Request::SetLayerProps(set) => {
+                // Not counted as unsaved.
+                self.layers[set.layer_id as usize].name = set.name;
+                Response::SetLayerProps(0)
+            }
+            Request::SaveChanges(_) => {
+                use km::save_changes_response::Result as Saved;
+                self.saves += 1;
+                let saved = if self.save() {
+                    Saved::Ok(true)
+                } else {
+                    Saved::Err(km::SaveChangesErrorCode::SaveChangesErrGeneric.into())
+                };
+                Response::SaveChanges(km::SaveChangesResponse {
+                    result: Some(saved),
+                })
+            }
+            other => panic!("unexpected request {other:?}"),
+        };
+        (lost != Lost::Response).then_some(response)
+    }
 }
 
 struct Bluetooth {
@@ -314,13 +464,23 @@ impl Behaviors {
 
     fn details(&self, id: u32) -> behaviors::GetBehaviorDetailsResponse {
         use behaviors::behavior_parameter_value_description::ValueType;
-        let parameter = |value_type| behaviors::BehaviorParameterValueDescription {
-            name: String::new(),
+        let named = |name: &str, value_type| behaviors::BehaviorParameterValueDescription {
+            name: name.into(),
             value_type: Some(value_type),
         };
+        let parameter = |value_type| named("", value_type);
+        let constant = |name, value| named(name, ValueType::Constant(value));
+        let range = |max| {
+            let range = behaviors::BehaviorParameterValueDescriptionRange { min: 0, max };
+            named("ID", ValueType::Range(range))
+        };
+        let key = || parameter(ValueType::HidUsage(Default::default()));
         let param1 = match id {
-            KEY_PRESS | STICKY_KEY => vec![parameter(ValueType::HidUsage(Default::default()))],
+            KEY_PRESS | STICKY_KEY | MOD_TAP => vec![key()],
             LAYER => vec![parameter(ValueType::LayerId(Default::default()))],
+            TAP_DANCE | MOD_MORPH => vec![range(15)],
+            MOUSE => vec![constant("MB1", 1), constant("MB2", 2), constant("a:b", 4)],
+            PROFILE => vec![constant("Next Profile", 1), constant("Clear", 0)],
             _ => vec![],
         };
         let name = match id {
@@ -330,15 +490,30 @@ impl Behaviors {
             SPARE => "Runtime Hold-Tap 1",
             TAP_DANCE => "Runtime Tap Dance",
             MOD_MORPH => "Runtime Mod-Morph",
+            TRANSPARENT => "Transparent",
+            MOUSE => "Mouse Key Press",
+            PROFILE => "Bluetooth",
             _ => "Sticky Key",
         };
         behaviors::GetBehaviorDetailsResponse {
             id,
             display_name: (*self.names.get(&id).unwrap_or(&name)).into(),
-            metadata: vec![behaviors::BehaviorBindingParametersSet {
-                param1,
-                param2: vec![],
-            }],
+            metadata: match id {
+                PROFILE => vec![
+                    behaviors::BehaviorBindingParametersSet {
+                        param1,
+                        param2: vec![],
+                    },
+                    behaviors::BehaviorBindingParametersSet {
+                        param1: vec![constant("Select Profile", 3)],
+                        param2: vec![range(4)],
+                    },
+                ],
+                _ => vec![behaviors::BehaviorBindingParametersSet {
+                    param1,
+                    param2: if id == MOD_TAP { vec![key()] } else { vec![] },
+                }],
+            },
         }
     }
 
@@ -540,6 +715,7 @@ impl Keyboard {
             combos: Combos::new(),
             macros: Macros::new(),
             bluetooth: Bluetooth::new(),
+            keymap: Keymap::new(),
         }
     }
 
@@ -1120,7 +1296,7 @@ impl Keyboard {
                 let response_type = match request.request_type? {
                     RequestType::ListAllBehaviors(_) => {
                         ResponseType::ListAllBehaviors(behaviors::ListAllBehaviorsResponse {
-                            behaviors: (KEY_PRESS..=STICKY_KEY).collect(),
+                            behaviors: (KEY_PRESS..=PROFILE).collect(),
                         })
                     }
                     RequestType::GetBehaviorDetails(get) => {
@@ -1131,6 +1307,9 @@ impl Keyboard {
                     response_type: Some(response_type),
                 }))
             }
+            Request::Keymap(request) if !self.locked => Some(Response::Keymap(km::Response {
+                response_type: Some(self.keymap.answer(request.request_type?)?),
+            })),
             _ => Some(unlock_required()),
         }
     }
@@ -2605,4 +2784,252 @@ fn checks_bluetooth_when_the_response_is_lost() {
             "{args:?}"
         );
     }
+}
+
+fn keymap(keyboard: &mut Keyboard, args: &[&str], input: &str) -> Result<(), (Kind, String)> {
+    let args = [&["rokibo", "keymap"], args].concat();
+    let Ok(mut cli) = Cli::try_parse_from(args) else {
+        return Err((Kind::Usage, String::new()));
+    };
+    let error = |error: crate::error::Error| (error.kind, error.to_string());
+    if let Some((settings, single)) = cli.command.expandable() {
+        crate::stdin::expand(settings, single, input.as_bytes()).map_err(error)?;
+    }
+    let Command::Keymap(command) = cli.command else {
+        unreachable!()
+    };
+    let mut session = Session::open(keyboard).unwrap();
+    session.timeout = Duration::from_millis(30);
+    crate::keymap(&mut session, &command, false).map_err(error)
+}
+
+fn kind(result: Result<(), (Kind, String)>) -> Result<(), Kind> {
+    result.map_err(|(kind, _)| kind)
+}
+
+/// What `keymap get` prints for some keys, and its JSON.
+fn printed_keys(
+    keyboard: &mut Keyboard,
+    id: u32,
+    positions: &[u32],
+) -> (String, serde_json::Value) {
+    let mut session = Session::open(keyboard).unwrap();
+    let catalog = crate::behavior::Catalog::read(&mut session).unwrap();
+    let keymap = crate::keymap::read(&mut session).unwrap();
+    let layer = crate::keymap::layer(&keymap, id).unwrap();
+    let keys = crate::keymap::select(layer, positions).unwrap();
+    (
+        crate::keymap::to_text(&keys, &catalog),
+        crate::keymap::to_json(layer, &keys, &catalog),
+    )
+}
+
+#[test]
+fn changes_the_keymap() {
+    let mut keyboard = Keyboard::new();
+    let set = [
+        "set",
+        "2",
+        "3=Mod-Tap:LSHFT:A",
+        "0=key:ESC",
+        "39=Momentary Layer",
+        "4=Mouse Key Press:MB2",
+        "5=Mouse Key Press:4",
+        "6=Bluetooth:Select Profile:0",
+        "7=Bluetooth:0",
+        "8=Runtime Tap Dance:15",
+        "9=Transparent",
+    ];
+    keymap(&mut keyboard, &set, "").unwrap();
+    assert_eq!(keyboard.keymap.set, [0, 3, 4, 5, 6, 7, 8, 39]);
+    assert_eq!(keyboard.keymap.layers, keyboard.keymap.stored);
+    let (text, json) = printed_keys(&mut keyboard, 2, &[0, 3, 4, 5, 6, 7, 8, 9, 39]);
+    assert_eq!(
+        text,
+        "0=key:ESC\n3=Mod-Tap:LSHFT:A\n4=Mouse Key Press:MB2\n5=Mouse Key Press:4\n\
+         6=Bluetooth:Select Profile:0\n7=Bluetooth:Clear\n8=Runtime Tap Dance:15\n\
+         9=Transparent\n39=Momentary Layer:0\n"
+    );
+    assert_eq!(json["layer"], 2);
+    assert_eq!(
+        json["keys"][1],
+        serde_json::json!({ "position": 3, "binding": "Mod-Tap:LSHFT:A" })
+    );
+
+    // The output of get changes nothing, and copies a layer.
+    let (all, _) = printed_keys(&mut keyboard, 2, &[]);
+    assert_eq!(all.lines().count(), 40);
+    keymap(&mut keyboard, &["set", "2", "-"], &all).unwrap();
+    assert_eq!(keyboard.keymap.saves, 1);
+    keymap(&mut keyboard, &["set", "5", "-", "0=key:Q"], &all).unwrap();
+    let (copy, _) = printed_keys(&mut keyboard, 5, &[]);
+    assert_eq!(copy, all.replace("0=key:ESC", "0=key:Q"));
+
+    for args in [&["list"][..], &["get", "2"], &["get", "2", "39", "0"]] {
+        keymap(&mut keyboard, args, "").unwrap();
+    }
+}
+
+#[test]
+fn refuses_wrong_keymap_arguments_without_changing_anything() {
+    let mut keyboard = Keyboard::new();
+    keyboard.keymap.unsaved = true;
+    for args in [
+        &["get", "7"][..],
+        &["get", "0", "40"],
+        &["set", "0"],
+        &["set", "0", "key:A"],
+        &["set", "0", "x=key:A"],
+        &["set", "0", "-1=key:A"],
+        &["set", "0", "1=key:A", "1=key:B"],
+        &["set", "0", "40=key:A"],
+        &["set", "7", "0=key:A"],
+        &["set", "0", "0=key:A", "1=key:NOPE"],
+        &["set", "0", "1=Nope"],
+        &["set", "0", "1=Momentary Layer:7"],
+        &["set", "0", "1=Mod-Tap:LSHFT"],
+        &["set", "0", "1=Mouse Key Press"],
+        &["set", "0", "1=Mouse Key Press:MB9"],
+        &["set", "0", "1=Mouse Key Press:3"],
+        &["set", "0", "1=Bluetooth:Select Profile:5"],
+        &["set", "0", "1=Bluetooth:Next Profile:1"],
+        &["set", "0", "1=Transparent:1"],
+        &["rename", "7", "A"],
+        &["rename", "0", ""],
+        &["rename", "0", "a\nb"],
+        &["rename", "0", "ああああああab"],
+    ] {
+        let args = match args[0] {
+            "get" => args.to_vec(),
+            _ => [args, &["--discard-unsaved"]].concat(),
+        };
+        let result = keymap(&mut keyboard, &args, "");
+        assert_eq!(kind(result), Err(Kind::Usage), "{args:?}");
+    }
+    assert!(keyboard.keymap.unsaved, "nothing is discarded");
+    assert!(keyboard.keymap.set.is_empty());
+
+    keyboard.locked = true;
+    for args in [
+        &["list"][..],
+        &["get", "0"],
+        &["set", "0", "0=key:A"],
+        &["rename", "0", "A"],
+    ] {
+        assert_eq!(kind(keymap(&mut keyboard, args, "")), Err(Kind::Locked));
+    }
+    let wrong = ["set", "0", "key:A"];
+    assert_eq!(kind(keymap(&mut keyboard, &wrong, "")), Err(Kind::Usage));
+}
+
+#[test]
+fn discards_an_unsaved_keymap_only_when_told_to() {
+    let mut keyboard = Keyboard::new();
+    keyboard.keymap.layers[1].bindings[1].behavior_id = MOUSE as i32;
+    keyboard.keymap.unsaved = true;
+    for args in [["set", "0", "0=key:A"], ["rename", "0", "A"]] {
+        let result = keymap(&mut keyboard, &args, "");
+        assert_eq!(kind(result), Err(Kind::Conflict));
+    }
+    assert_eq!(keyboard.keymap.saves, 0);
+    let args = ["set", "0", "0=key:A", "--discard-unsaved"];
+    keymap(&mut keyboard, &args, "").unwrap();
+    assert_eq!(
+        keyboard.keymap.stored[1].bindings[1].behavior_id,
+        TRANSPARENT as i32
+    );
+    assert_eq!(keyboard.keymap.layers, keyboard.keymap.stored);
+}
+
+#[test]
+fn reports_what_a_failed_keymap_change_left() {
+    let args = ["set", "0", "0=key:A", "1=key:B", "2=key:C"];
+
+    let mut keyboard = Keyboard::new();
+    keyboard.keymap.refuse = Some(1);
+    let (kind, message) = keymap(&mut keyboard, &args, "").unwrap_err();
+    assert_eq!(kind, Kind::Usage);
+    assert!(message.contains("位置 1 の動作の引数"), "{message}");
+    assert!(message.ends_with("設定は変わっていません。"), "{message}");
+    assert_eq!(keyboard.keymap.layers, Keymap::new().layers);
+
+    let mut keyboard = Keyboard::new();
+    keyboard.keymap.save_only = Some(0);
+    let (kind, message) = keymap(&mut keyboard, &args, "").unwrap_err();
+    assert_eq!(kind, Kind::Failed);
+    assert!(message.ends_with("設定は変わっていません。"), "{message}");
+
+    let mut keyboard = Keyboard::new();
+    keyboard.keymap.save_only = Some(1);
+    let (kind, message) = keymap(&mut keyboard, &args, "").unwrap_err();
+    assert_eq!(kind, Kind::Unknown);
+    assert!(
+        message.ends_with(
+            "変わったキー:\n  0=key:A\n元のままのキー:\n  1=Transparent\n  2=Transparent"
+        ),
+        "{message}"
+    );
+    assert_eq!(keyboard.keymap.layers, keyboard.keymap.stored);
+    // The same command finishes the change.
+    keyboard.keymap.save_only = None;
+    keyboard.keymap.set.clear();
+    keymap(&mut keyboard, &args, "").unwrap();
+    assert_eq!(keyboard.keymap.set, [1, 2]);
+
+    // Every key was stored and something after them failed.
+    let mut keyboard = Keyboard::new();
+    keyboard.keymap.save_only = Some(3);
+    keymap(&mut keyboard, &args, "").unwrap();
+}
+
+#[test]
+fn checks_the_keymap_when_a_response_is_lost() {
+    let args = ["set", "0", "0=key:A", "1=key:B"];
+    for (lost, expected) in [
+        (("set", Lost::Request), Err(Kind::Failed)),
+        (("set", Lost::Response), Err(Kind::Failed)),
+        (("save", Lost::Request), Err(Kind::Failed)),
+        (("save", Lost::Response), Ok(())),
+    ] {
+        let mut keyboard = Keyboard::new();
+        keyboard.keymap.lost = Some(lost);
+        let result = keymap(&mut keyboard, &args, "");
+        assert_eq!(kind(result), expected, "{}", lost.0);
+        assert_eq!(keyboard.keymap.layers, keyboard.keymap.stored);
+        assert!(!keyboard.keymap.unsaved);
+    }
+
+    let mut keyboard = Keyboard::new();
+    keyboard.keymap.refuse = Some(1);
+    keyboard.keymap.lost = Some(("discard", Lost::Request));
+    let result = keymap(&mut keyboard, &args, "");
+    assert_eq!(kind(result), Err(Kind::Unknown));
+}
+
+#[test]
+fn renames_a_layer() {
+    let mut keyboard = Keyboard::new();
+    keymap(&mut keyboard, &["rename", "5", "ああああああa"], "").unwrap();
+    assert_eq!(keyboard.keymap.stored[5].name, "ああああああa");
+
+    // ZMK does not report another client's unsaved name, so the same name is stored, too.
+    keyboard.keymap.layers[4].name = "B".into();
+    keymap(&mut keyboard, &["rename", "4", "B"], "").unwrap();
+    assert_eq!(keyboard.keymap.stored[4].name, "B");
+
+    // A discard alone would keep the new name of a layer never renamed before.
+    keyboard.keymap.save_only = Some(0);
+    for layer in ["3", "4"] {
+        let result = keymap(&mut keyboard, &["rename", layer, "C"], "");
+        assert_eq!(kind(result), Err(Kind::Failed));
+    }
+    assert_eq!(keyboard.keymap.layers[3].name, "L3");
+    assert_eq!(keyboard.keymap.layers[4].name, "B");
+
+    keyboard.keymap.save_only = None;
+    keyboard.keymap.lost = Some(("name", Lost::Response));
+    let args = ["rename", "3", "C"];
+    assert_eq!(kind(keymap(&mut keyboard, &args, "")), Err(Kind::Unknown));
+    keyboard.keymap.lost = Some(("save", Lost::Response));
+    assert_eq!(kind(keymap(&mut keyboard, &args, "")), Err(Kind::Unknown));
 }
