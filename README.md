@@ -1,7 +1,7 @@
 # rokibo
 
 Rokibo の設定を、USB 接続したコマンドラインから参照・変更します。
-現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）、コンボ、マクロです。
+現在の対象は、カーソル感度、スクロール倍率、ボールでスクロールするレイヤー、ボールのセンサー（CPI、省電力）、IPS 付きドングルのディスプレイ、タッチパッド操作（スクロール、ズーム、スワイプ）、キー動作（Hold-Tap、Tap Dance、Mod-Morph）、コンボ、マクロ、Bluetooth の接続先です。
 
 ## インストール
 
@@ -23,7 +23,7 @@ rokibo set trackball.sensitivity=1.5 trackball.scroll_layers=5,6
 rokibo set --wait-unlock trackball.scroll_scale=3/2
 ```
 
-- トラックボール、ディスプレイ、タッチパッド、コンボとマクロの共通設定、マクロの一覧の参照は Studio がロックされていても使えます。変更と、センサー、キー動作、各コンボ、マクロの内容の参照にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
+- トラックボール、ディスプレイ、タッチパッド、コンボとマクロの共通設定、マクロの一覧、Bluetooth の接続先の参照は Studio がロックされていても使えます。変更と、センサー、キー動作、各コンボ、マクロの内容の参照にはロックの解除が必要です（`Tab`、`Backspace` の順に押したまま `C` または `,`）。
 - 1回の `set` に書いた設定は、まとめて保存します。1つでも失敗したら、どれも変更しません。
 - ほかのアプリの保存していない変更が機器に残っていると、`set` は何も変更せずに終わります。`--discard-unsaved` を付けると、残っている変更を破棄してから保存します。
 - `get` の出力は、そのまま `set` の引数に使えます。
@@ -98,7 +98,7 @@ rokibo combo defaults get
 rokibo combo defaults set timeout_ms=60
 ```
 
-- コンボは番号で指定します。番号とキーの位置は0から始まるので、Studio の表示より1小さい値になります。
+- コンボは番号で指定します。番号とキーの位置は0から始まります。キーの位置は Studio の表示より1小さい値です。
 - `binding` の書き方はキー動作と同じです。`"Runtime Tap Dance:0"` のように、作ったキー動作も指定できます。
 - 1回のコマンドで変えるのは1件です。書いた設定をまとめて保存し、書かなかった設定は変えません。
 - `add` は空いている番号にだけ作成します。
@@ -131,6 +131,26 @@ rokibo macro defaults set tap_ms=40
 - `--discard-unsaved` は、すべてのマクロと共通設定の保存していない変更を破棄します。
 
 手順の一覧は `rokibo macro set --help` にあります。一覧の参照以外には、[zmk-config-rokibo_rev2#51](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/51) 以降のファームウェアが必要です。
+
+### Bluetooth
+
+```sh
+rokibo bluetooth list
+rokibo bluetooth select 1
+rokibo bluetooth rename 1 仕事用PC
+rokibo bluetooth unpair 1 --yes
+rokibo bluetooth output
+rokibo bluetooth output ble
+```
+
+- プロファイルの番号は0から始まります。キーマップの `BT_SEL` や Studio の表示と同じ番号です。
+- `list` の `*` は選択中のプロファイルです。
+- `rename` はペアリング済みのプロファイルに使えます。`""` を指定すると名前を消します。
+- `unpair` は `--yes` を付けたときだけ実行します。付けなければ、相手を表示して終わります。
+- `output` は、USB と Bluetooth の両方につながっているときの入力先です。`ble` に変えると、USB では通信できなくなることがあります。ドングルは、USB を挿し直すと `usb` に戻ります。
+- 機器が接続されていないプロファイルに切り替えると、キーボードが自動でロックします。
+
+参照はこれより前のファームウェアでも使えます。変更には、[zmk-config-rokibo_rev2#52](https://github.com/ihiroky/zmk-config-rokibo_rev2/pull/52) 以降のファームウェアが必要です。それより前では、切り替えの応答が届かないことがあります。
 
 ### 終了コード
 

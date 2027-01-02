@@ -190,7 +190,7 @@ TEMPORARY の書き込みは動作中の値だけを変える。
 | --- | --- | --- |
 | `cormoran_rip` | すべての変更。設定定義の書き込み権限も `UNSECURE` なので、汎用の Custom Settings RPC からも変えられる | 使用中のフォーク |
 | `cormoran__runtime_combo` | コンボと共通設定のすべての変更。設定定義は `SECURE` だが、専用の RPC は確認しない | フォークを作る |
-| `cormoran_ble` | プロファイルの切り替え、名前、ペアリング解除、左右の接続の消去、出力の優先順位 | フォークを作る |
+| `cormoran_ble` | プロファイルの切り替え、名前、ペアリング解除（1台、全台）、出力の優先順位。設計は [bluetooth-lock-design.md](bluetooth-lock-design.md) | フォークを作る |
 
 表は変更前の状態で、ソースで確認した。
 
@@ -236,7 +236,8 @@ ZMK 本体に新しいパッチは当てない。
 3. 項目2と項目3: キー動作の `Apply` として実装する（ファームウェアと Studio は2027-01-01 完了、IPS 付きドングルで確認済み。ihiroky/zmk-module-runtime-behaviors#2、ihiroky/rokibo-studio#22）。CLI の `behavior` コマンドも実装し、同じドングルで確認済み
 4. CPI などのセンサー設定（2027-01-01 完了。ドングル経由で実機確認済み。[sensor-design.md](sensor-design.md)）
 5. ディスプレイとタッチパッド（2027-01-02 実装。IPS 付きドングルで確認済み。[display-touchpad-design.md](display-touchpad-design.md)）
-6. コンボ、マクロ。項目4の残りもここで行う
+6. コンボ、マクロ（2027-01-02 完了。[combo-design.md](combo-design.md)、[macro-design.md](macro-design.md)）
+7. 項目4の残りの Bluetooth（2027-01-02 実装。IPS 付きドングルで確認済み。[bluetooth-lock-design.md](bluetooth-lock-design.md)）
 
 ## 実装の順序
 

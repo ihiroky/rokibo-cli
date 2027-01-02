@@ -46,6 +46,10 @@ pub mod runtime_combo {
     include!(concat!(env!("OUT_DIR"), "/cormoran.runtime_combo.rs"));
 }
 
+pub mod ble_management {
+    include!(concat!(env!("OUT_DIR"), "/zmk.ble_management.rs"));
+}
+
 pub mod runtime_macro {
     include!(concat!(env!("OUT_DIR"), "/cormoran.runtime_macro.rs"));
 }

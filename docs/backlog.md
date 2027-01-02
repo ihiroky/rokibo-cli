@@ -34,7 +34,13 @@
 
 ## フォークの CI: Web UI の公開に失敗する
 
-- 状態: 修正の PR を作成済み（2027-01-02）
+- 状態: 対応済み（2027-01-02）
 - フォークには GitHub Pages と Cloudflare の設定がないので、`Test and Build Web UI` の公開用ジョブ（`release`、`preview`）が失敗する。本家でだけ動かすように変える
 - PR: ihiroky/zmk-feature-runtime-macro#2、ihiroky/zmk-feature-runtime-combo#3、ihiroky/zmk-feature-custom-settings#4、ihiroky/zmk-driver-pmw3610-with-custom-studio-rpc#4。`zmk-module-runtime-input-processor` は対応済み（`925ee4a`）
 - `zmk-feature-custom-settings` の `main` は本家の写しなので直していない。本家の更新を取り込んで `main` に push すると `release` が失敗する
+
+## Bluetooth のモジュールの本家の更新を取り込む
+
+- 状態: 本家の対応待ち（2027-01-02）
+- 本家では、プロファイル名の保存を Custom Settings に移す変更が提案されている（cormoran/zmk-module-ble-management#7、未マージ）。フォークで行う名前の修正と重なる
+- 取り込む前に確認すること: 書き込み権限、空いている保存枠の判定、保存済みの名前の移行。詳細は [bluetooth-lock-design.md](bluetooth-lock-design.md) の「上流を取り込むときの備え」
